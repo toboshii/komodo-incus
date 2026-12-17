@@ -75,6 +75,11 @@ pub struct ProjectCreateOptions {
   pub x_incus: HashMap<String, String>,
   /// Network driver from `x-incus-compose` (`auto`, `bridge`, or `ovn`).
   pub network_driver: Option<String>,
+  /// Reason to refuse project creation if the project would get
+  /// `features.networks=true` (NAT published port, `include`/`extends`,
+  /// unreadable port, `--network-driver` in `extra_args`, or
+  /// `INCUS_COMPOSE_NETWORK_DRIVER`).
+  pub refuse_if_features_networks: Option<String>,
 }
 
 impl DeployRecord {
@@ -154,7 +159,7 @@ fn decide(
         Ok(Ownership::Own(record))
       } else {
         Err(anyhow!(
-          "The Incus project '{name}' is already held by compose project '{}'. If two Stacks share this name, set another project name on one of them. If you renamed '{}' to '{project}', destroy it first, then remove the old Incus project '{name}' yourself with `incus project delete --force {name}` (WARNING: `--force` deletes all remaining volumes, their data, and cached images in '{name}').",
+          "The Incus project '{name}' is already held by compose project '{}'. If two Stacks share this name, set another project name on one of them. If you renamed '{}' to '{project}', remove the old Incus project '{name}' yourself with `incus project delete --force {name}` (WARNING: `--force` deletes all remaining volumes, their data, instances, and cached images in '{name}').",
           record.project,
           record.project
         ))
@@ -223,12 +228,18 @@ async fn build_project_config(
           }
         }
       }
-      other => {
+      _ => {
         return Err(anyhow!(
-          "Invalid x-incus-compose network driver {other:?}: expected auto, bridge or ovn"
+          "Invalid x-incus-compose network driver: expected auto, bridge or ovn"
         ));
       }
     }
+  }
+  if config.get("features.networks").map(String::as_str)
+    == Some("true")
+    && let Some(reason) = &options.refuse_if_features_networks
+  {
+    return Err(anyhow!("{reason}"));
   }
   // Last, so x-incus cannot drop or overwrite Komodo's ownership mark.
   config.insert(RECORD_KEY.to_string(), record_id.to_string());
@@ -288,40 +299,31 @@ pub async fn begin_deploy(
       .create_project(&record.incus_project, &description, &config)
       .await
     {
-      // Only remove our record when Incus confirms the project does
-      // not exist or is not ours. If Incus created the project with
-      // our mark (e.g. answered 500 or timed out) or the result is
-      // unknown (GET also fails), keep the record so a retry recovers.
-      // Keeping a record is safe: an unmarked project is never owned.
-      match client.project(&record.incus_project).await {
-        Ok(None) => {
-          forget_if_id(&dir, &record.incus_project, &record.id);
-        }
-        Ok(Some(existing)) if !record.owns(&existing) => {
-          forget_if_id(&dir, &record.incus_project, &record.id);
-        }
-        Ok(Some(_)) | Err(_) => {}
-      }
+      // Keep the record after every failed or unknown create so a
+      // retry can recover if Incus created the marked project despite
+      // the error. Keeping a record is safe: an unmarked project is
+      // never owned.
       return Err(e).context("Failed to create the Incus project");
     }
   }
   Ok(record)
 }
 
-fn forget_if_id(dir: &Path, incus_project: &str, id: &str) {
-  if read(dir, incus_project)
-    .ok()
-    .flatten()
-    .is_some_and(|r| r.id == id)
-  {
-    let _ = std::fs::remove_file(record_path(dir, incus_project));
-  }
-}
-
 /// Removes the record of a project which isn't in Incus any more.
-pub fn forget(project: &str) -> anyhow::Result<()> {
-  let path =
-    record_path(&records_dir(), &incus_project_name(project)?);
+/// Takes the same per-project lock as [begin_deploy] and re-checks
+/// Incus under the lock so `down` cannot remove the record of a
+/// concurrent first deploy.
+pub async fn forget(
+  client: &IncusClient,
+  project: &str,
+) -> anyhow::Result<()> {
+  let incus_project = incus_project_name(project)?;
+  let path = record_path(&records_dir(), &incus_project);
+  let lock = project_lock(&path);
+  let _guard = lock.lock().await;
+  if client.project(&incus_project).await?.is_some() {
+    return Ok(());
+  }
   match std::fs::remove_file(&path) {
     Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
       Err(e).with_context(|| format!("Failed to remove {path:?}"))
@@ -506,6 +508,7 @@ pub mod tests {
       e.to_string().contains("deletes all remaining volumes"),
       "{e}"
     );
+    assert!(!e.to_string().contains("destroy it first"), "{e}");
   }
 
   #[test]
@@ -549,9 +552,29 @@ pub mod tests {
   #[tokio::test]
   async fn a_record_which_stays_is_an_error() {
     let fake = FakeIncus::start("forget");
-    forget("app").unwrap();
+    let client = IncusClient::new().unwrap();
+    forget(&client, "app").await.unwrap();
     let path = fake.path("root/incus/records/app.json");
     std::fs::create_dir_all(&path).unwrap();
-    forget("app").unwrap_err();
+    forget(&client, "app").await.unwrap_err();
+  }
+
+  #[tokio::test]
+  async fn build_project_config_rejects_unknown_driver() {
+    let _fake = FakeIncus::start("unknown-drv");
+    let client = IncusClient::new().unwrap();
+    let opts = ProjectCreateOptions {
+      network_driver: Some(String::from("secret_bogus")),
+      ..Default::default()
+    };
+    let e = build_project_config(&client, "id-1", &opts)
+      .await
+      .unwrap_err();
+    let msg = e.to_string();
+    assert!(
+      msg.contains("Invalid x-incus-compose network driver"),
+      "{msg}"
+    );
+    assert!(!msg.contains("secret_bogus"), "{msg}");
   }
 }

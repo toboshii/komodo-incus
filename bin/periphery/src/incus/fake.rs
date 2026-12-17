@@ -90,7 +90,7 @@ impl FakeIncus {
     let dir = fake.dir.clone();
     let app = Router::new().fallback(
       move |method: Method, uri: Uri, body: Bytes| async move {
-        answer(&dir, method, uri, &body)
+        answer(&dir, method, uri, &body).await
       },
     );
     tokio::spawn(async move { axum::serve(listener, app).await });
@@ -246,7 +246,7 @@ fn read_instances(dir: &Path, project: Option<&str>) -> Vec<Value> {
 }
 
 /// The answers are shaped as the ones of Incus 7.7.
-fn answer(
+async fn answer(
   dir: &Path,
   method: Method,
   uri: Uri,
@@ -277,7 +277,9 @@ fn answer(
   }
   match (method.as_str(), segments.as_slice()) {
     ("GET", ["os", "1.0"]) => {
-      if dir.join("incus-os").exists() {
+      if dir.join("broken-GET-os").exists() {
+        error(StatusCode::INTERNAL_SERVER_ERROR, "os proxy error")
+      } else if dir.join("incus-os").exists() {
         ok(json!({}))
       } else {
         error(StatusCode::BAD_REQUEST, "not IncusOS")
@@ -312,6 +314,14 @@ fn answer(
       ok(Value::Array(projects))
     }
     ("POST", ["1.0", "projects"]) => {
+      if dir.join("block-POST-projects").exists() {
+        let _ = std::fs::remove_file(dir.join("block-POST-projects"));
+        std::fs::write(dir.join("in-POST-projects"), "").unwrap();
+        while !dir.join("release-POST-projects").exists() {
+          tokio::time::sleep(std::time::Duration::from_millis(5))
+            .await;
+        }
+      }
       if dir.join("notfound-POST-projects").exists() {
         return error(StatusCode::NOT_FOUND, "Not found");
       }
@@ -399,7 +409,16 @@ fn answer(
         error(StatusCode::BAD_REQUEST, "OVN is not configured")
       }
     }
-    ("DELETE", ["1.0", "networks", _name]) => ok(json!({})),
+    ("DELETE", ["1.0", "networks", name]) => {
+      use std::io::Write;
+      let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("deleted-networks"))
+        .unwrap();
+      writeln!(file, "{name}").unwrap();
+      ok(json!({}))
+    }
     ("GET", ["1.0", "images"]) => {
       if !query.contains("recursion=1")
         || !query.contains("all-projects=true")

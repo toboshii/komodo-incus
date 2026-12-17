@@ -159,7 +159,7 @@ impl IncusClient {
     if !created {
       return false;
     }
-    let _ = self
+    if let Err(e) = self
       .request::<serde_json::Value>(
         Method::DELETE,
         &format!(
@@ -168,7 +168,13 @@ impl IncusClient {
         ),
         None,
       )
-      .await;
+      .await
+    {
+      tracing::warn!(
+        network = %probe_name,
+        "Failed to delete OVN probe network | {e:#}"
+      );
+    }
     true
   }
 

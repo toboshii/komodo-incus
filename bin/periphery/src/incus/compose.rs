@@ -196,16 +196,8 @@ pub async fn up(
     }
   }
 
-  let create_options = match load_project_create_options(&files) {
-    Ok(options) => options,
-    Err(e) => {
-      res.logs.push(error_log("Parse Compose Services", e));
-      return Ok(res);
-    }
-  };
-
-  // Parse extra args before writing the deploy record or creating
-  // the Incus project.
+  // Parse extra args before checking compose options, writing the
+  // deploy record, or creating the Incus project.
   let build_extra_args = if stack.config.run_build {
     match split_args(
       "build_extra_args",
@@ -227,6 +219,15 @@ pub async fn up(
       Ok(args) => args,
       Err(e) => {
         res.logs.push(error_log("Compose Up", e));
+        return Ok(res);
+      }
+    };
+
+  let create_options =
+    match load_project_create_options(&files, &up_extra_args) {
+      Ok(options) => options,
+      Err(e) => {
+        res.logs.push(error_log("Parse Compose Services", e));
         return Ok(res);
       }
     };
@@ -394,7 +395,7 @@ pub async fn pull(
     let version = incus_compose_version().await?;
     let ownership = record::ownership(&client, &project).await?;
     let create_options = if matches!(ownership, Ownership::Missing) {
-      load_project_create_options(&files)?
+      load_project_create_options(&files, &[])?
     } else {
       ProjectCreateOptions::default()
     };
@@ -429,81 +430,1011 @@ pub async fn pull(
 /// automatic `*.incus.*` override files, in the same order as
 /// incus-compose (`cmd/incus-compose/main.go`).
 ///
-/// `incus-compose config` omits top-level `x-incus`/`x-incus-compose`
-/// extensions from its rendered output, so we read the files directly.
+/// Refuses any construct in those settings that Komodo cannot be sure
+/// it reads the same way as incus-compose (interpolation `$`, merge
+/// keys, tags, non-plain scalars, disagreeing network driver keys,
+/// multi-document files containing those keys, or `_pre`/`_post`
+/// config directory overrides containing those keys). Never prints
+/// setting values in errors.
 fn load_project_create_options(
   files: &ComposeFiles,
+  up_extra_args: &[String],
+) -> anyhow::Result<ProjectCreateOptions> {
+  let env_network_driver =
+    std::env::var("INCUS_COMPOSE_NETWORK_DRIVER")
+      .ok()
+      .filter(|v| !v.is_empty());
+  let config_dir = incus_compose_config_dir();
+  load_project_create_options_with(
+    files,
+    up_extra_args,
+    env_network_driver.as_deref(),
+    config_dir.as_deref(),
+  )
+}
+
+fn incus_compose_config_dir() -> Option<PathBuf> {
+  if let Some(dir) = std::env::var_os("INCUS_COMPOSE_CONF")
+    && !dir.is_empty()
+  {
+    return Some(PathBuf::from(dir));
+  }
+  if let Some(dir) = std::env::var_os("XDG_CONFIG_HOME")
+    && !dir.is_empty()
+  {
+    return Some(PathBuf::from(dir).join("incus-compose"));
+  }
+  std::env::var_os("HOME")
+    .filter(|home| !home.is_empty())
+    .map(|home| {
+      PathBuf::from(home).join(".config").join("incus-compose")
+    })
+}
+
+fn config_dir_override_files(config_dir: &Path) -> Vec<String> {
+  [
+    "local_pre.yaml",
+    "local_pre.yml",
+    "_pre.yaml",
+    "_pre.yml",
+    "local_post.yaml",
+    "local_post.yml",
+    "_post.yaml",
+    "_post.yml",
+  ]
+  .into_iter()
+  .map(|name| config_dir.join(name))
+  .filter(|path| path.exists())
+  .map(|path| path.to_string_lossy().into_owned())
+  .collect()
+}
+
+fn has_network_driver_flag(args: &[String]) -> bool {
+  args.iter().any(|arg| {
+    arg == "--network-driver" || arg.starts_with("--network-driver=")
+  })
+}
+
+fn load_project_create_options_with(
+  files: &ComposeFiles,
+  up_extra_args: &[String],
+  env_network_driver: Option<&str>,
+  config_dir: Option<&Path>,
 ) -> anyhow::Result<ProjectCreateOptions> {
   let overrides = incus_override_files(files);
-  let mut merged = ProjectCreateOptions::default();
+  let mut merged_x_incus = HashMap::new();
+  let mut merged_nested_driver: Option<String> = None;
+  let mut merged_flat_driver: Option<String> = None;
+  let mut refuse_if_features_networks: Option<String> = None;
+
+  if has_network_driver_flag(up_extra_args) {
+    refuse_if_features_networks = Some(String::from(
+      "Passing --network-driver in extra_args is not supported yet when the Incus project would get features.networks=true. Set x-incus-compose.network.driver in the compose file instead.",
+    ));
+  } else if env_network_driver.is_some_and(|v| !v.is_empty()) {
+    refuse_if_features_networks = Some(String::from(
+      "Setting INCUS_COMPOSE_NETWORK_DRIVER is not supported yet when the Incus project would get features.networks=true. Set x-incus-compose.network.driver in the compose file instead.",
+    ));
+  }
+
+  if let Some(dir) = config_dir {
+    for path in config_dir_override_files(dir) {
+      let contents =
+        std::fs::read_to_string(&path).with_context(|| {
+          format!("Failed to read incus-compose config file {path:?}")
+        })?;
+      let parsed = parse_compose_file(&path, &contents)?;
+      if parsed.has_x_incus {
+        return Err(anyhow!(
+          "In compose file {path:?}, key 'x-incus': incus-compose config directory _pre/_post overrides are not supported yet for project config"
+        ));
+      }
+      if parsed.has_network_driver_setting {
+        return Err(anyhow!(
+          "In compose file {path:?}, key 'x-incus-compose': incus-compose config directory _pre/_post overrides are not supported yet for network driver settings"
+        ));
+      }
+      if refuse_if_features_networks.is_none() {
+        refuse_if_features_networks =
+          parsed.refuse_if_features_networks;
+      }
+    }
+  }
+
   for path in files.files.iter().chain(&overrides) {
     let contents =
       std::fs::read_to_string(path).with_context(|| {
         format!("Failed to read compose file {path:?}")
       })?;
-    let parsed = parse_project_create_options(&contents)
-      .with_context(|| format!("In compose file {path:?}"))?;
-    merged.x_incus.extend(parsed.x_incus);
-    if parsed.network_driver.is_some() {
-      merged.network_driver = parsed.network_driver;
+    let parsed = parse_compose_file(path, &contents)?;
+    merged_x_incus.extend(parsed.x_incus);
+    if let Some(d) = parsed.nested_network_driver {
+      merged_nested_driver = Some(d);
+    }
+    if let Some(d) = parsed.flat_network_driver {
+      merged_flat_driver = Some(d);
+    }
+    if refuse_if_features_networks.is_none() {
+      refuse_if_features_networks =
+        parsed.refuse_if_features_networks;
     }
   }
-  Ok(merged)
+
+  let network_driver = match (
+    merged_nested_driver,
+    merged_flat_driver,
+  ) {
+    (Some(nested), Some(flat)) if nested != flat => {
+      return Err(anyhow!(
+        "In compose files: 'x-incus-compose.network.driver' and 'x-incus-compose.network-driver' disagree; set only one"
+      ));
+    }
+    (Some(nested), _) => Some(nested),
+    (None, Some(flat)) => Some(flat),
+    (None, None) => None,
+  };
+
+  Ok(ProjectCreateOptions {
+    x_incus: merged_x_incus,
+    network_driver,
+    refuse_if_features_networks,
+  })
 }
 
-/// Extracts the top-level `x-incus` project config and
-/// `x-incus-compose` network driver from a compose YAML file,
-/// matching incus-compose's `project.Load`.
-fn parse_project_create_options(
+#[derive(Default)]
+struct ParsedComposeFile {
+  x_incus: HashMap<String, String>,
+  nested_network_driver: Option<String>,
+  flat_network_driver: Option<String>,
+  has_x_incus: bool,
+  has_network_driver_setting: bool,
+  refuse_if_features_networks: Option<String>,
+}
+
+/// Parses a single compose YAML file (which may contain multiple YAML
+/// documents), extracting `x-incus` project config, `x-incus-compose`
+/// network driver, and any P2 refusal reason for OVN hosts.
+fn parse_compose_file(
+  path: &str,
   raw_config: &str,
-) -> anyhow::Result<ProjectCreateOptions> {
-  #[derive(serde::Deserialize, Default)]
-  struct ComposeExtensions {
-    #[serde(default, rename = "x-incus")]
-    x_incus: HashMap<String, serde_yaml_ng::Value>,
-    #[serde(default, rename = "x-incus-compose")]
-    x_incus_compose: Option<XIncusCompose>,
-  }
-  #[derive(serde::Deserialize, Default)]
-  struct XIncusCompose {
-    #[serde(default)]
-    network: Option<XIncusComposeNetwork>,
-    #[serde(default, rename = "network-driver")]
-    network_driver: Option<String>,
-  }
-  #[derive(serde::Deserialize, Default)]
-  struct XIncusComposeNetwork {
-    #[serde(default)]
-    driver: Option<String>,
+) -> anyhow::Result<ParsedComposeFile> {
+  use serde::Deserialize;
+
+  let mut docs = Vec::new();
+  for doc in serde_yaml_ng::Deserializer::from_str(raw_config) {
+    docs.push(serde_yaml_ng::Value::deserialize(doc).with_context(
+      || {
+        format!(
+          "In compose file {path:?}: failed to parse compose YAML"
+        )
+      },
+    )?);
   }
 
-  let ext = serde_yaml_ng::from_str::<ComposeExtensions>(raw_config)
-    .context("Failed to parse Incus compose extensions")?;
-  let mut x_incus = HashMap::with_capacity(ext.x_incus.len());
-  for (key, value) in ext.x_incus {
-    let string_value = match value {
-      serde_yaml_ng::Value::String(s) => s,
-      serde_yaml_ng::Value::Bool(b) => b.to_string(),
-      serde_yaml_ng::Value::Number(n) => n.to_string(),
-      serde_yaml_ng::Value::Null => String::new(),
-      other => {
+  let mut result = ParsedComposeFile::default();
+
+  if docs.len() > 1 {
+    for doc in &docs {
+      if matches!(doc, serde_yaml_ng::Value::Tagged(_)) {
         return Err(anyhow!(
-          "Invalid x-incus project config value for {key:?}: expected scalar, got {other:?}"
+          "In compose file {path:?}: YAML tags in multi-document compose files are not supported yet"
+        ));
+      }
+      if let serde_yaml_ng::Value::Mapping(root) = doc {
+        if mapping_get(root, "x-incus").is_some() {
+          return Err(anyhow!(
+            "In compose file {path:?}, key 'x-incus': multiple YAML documents in one file are not supported yet when 'x-incus' is set"
+          ));
+        }
+        if let Some(ic) = mapping_get(root, "x-incus-compose")
+          && has_network_driver_in_value(ic)
+        {
+          return Err(anyhow!(
+            "In compose file {path:?}, key 'x-incus-compose': multiple YAML documents in one file are not supported yet when network driver settings are set"
+          ));
+        }
+        if result.refuse_if_features_networks.is_none() {
+          result.refuse_if_features_networks =
+            check_features_networks_compat(path, root);
+        }
+      }
+    }
+    return Ok(result);
+  }
+
+  let Some(doc) = docs.into_iter().next() else {
+    return Ok(result);
+  };
+  if matches!(doc, serde_yaml_ng::Value::Null) {
+    return Ok(result);
+  }
+  if matches!(doc, serde_yaml_ng::Value::Tagged(_)) {
+    return Err(anyhow!(
+      "In compose file {path:?}: YAML tags at the document root are not supported yet"
+    ));
+  }
+  let serde_yaml_ng::Value::Mapping(root) = doc else {
+    return Ok(result);
+  };
+
+  if let Some(x_incus_val) = mapping_get(&root, "x-incus") {
+    result.has_x_incus = true;
+    result.x_incus = parse_x_incus_mapping(path, x_incus_val)?;
+    validate_raw_section(raw_config, path, "x-incus")?;
+  }
+
+  if let Some(ic_val) = mapping_get(&root, "x-incus-compose") {
+    let (nested, flat, has_driver) =
+      parse_x_incus_compose(path, raw_config, ic_val)?;
+    result.nested_network_driver = nested;
+    result.flat_network_driver = flat;
+    result.has_network_driver_setting = has_driver;
+  }
+
+  result.refuse_if_features_networks =
+    check_features_networks_compat(path, &root);
+
+  Ok(result)
+}
+
+fn mapping_get<'a>(
+  map: &'a serde_yaml_ng::Mapping,
+  key: &str,
+) -> Option<&'a serde_yaml_ng::Value> {
+  map.get(serde_yaml_ng::Value::String(key.to_string()))
+}
+
+fn has_merge_key(map: &serde_yaml_ng::Mapping) -> bool {
+  mapping_get(map, "<<").is_some()
+}
+
+fn has_network_driver_in_value(val: &serde_yaml_ng::Value) -> bool {
+  match val {
+    serde_yaml_ng::Value::Tagged(_) => true,
+    serde_yaml_ng::Value::Mapping(map) => {
+      has_merge_key(map)
+        || mapping_get(map, "network").is_some()
+        || mapping_get(map, "network-driver").is_some()
+    }
+    serde_yaml_ng::Value::Null => false,
+    _ => true,
+  }
+}
+
+fn parse_x_incus_mapping(
+  path: &str,
+  val: &serde_yaml_ng::Value,
+) -> anyhow::Result<HashMap<String, String>> {
+  if matches!(val, serde_yaml_ng::Value::Tagged(_)) {
+    return Err(anyhow!(
+      "In compose file {path:?}, key 'x-incus': YAML tags are not supported yet"
+    ));
+  }
+  let serde_yaml_ng::Value::Mapping(map) = val else {
+    return Err(anyhow!(
+      "In compose file {path:?}, key 'x-incus': expected a mapping of project config keys"
+    ));
+  };
+  let mut out = HashMap::with_capacity(map.len());
+  for (k, v) in map {
+    let serde_yaml_ng::Value::String(key) = k else {
+      return Err(anyhow!(
+        "In compose file {path:?}, key 'x-incus': non-string keys are not supported yet"
+      ));
+    };
+    if key == "<<" {
+      return Err(anyhow!(
+        "In compose file {path:?}, key 'x-incus.<<': YAML merge keys are not supported yet"
+      ));
+    }
+    if key.contains('$') {
+      return Err(anyhow!(
+        "In compose file {path:?}, key 'x-incus': variable interpolation ('$') in keys is not supported yet"
+      ));
+    }
+    let string_value = match v {
+      serde_yaml_ng::Value::Tagged(_) => {
+        return Err(anyhow!(
+          "In compose file {path:?}, key 'x-incus.{key}': YAML tags are not supported yet"
+        ));
+      }
+      serde_yaml_ng::Value::String(s) => {
+        if s.contains('$') {
+          return Err(anyhow!(
+            "In compose file {path:?}, key 'x-incus.{key}': variable interpolation ('$') is not supported yet"
+          ));
+        }
+        s.clone()
+      }
+      serde_yaml_ng::Value::Bool(b) => b.to_string(),
+      serde_yaml_ng::Value::Number(n) if n.is_i64() || n.is_u64() => {
+        n.to_string()
+      }
+      serde_yaml_ng::Value::Number(_) => {
+        return Err(anyhow!(
+          "In compose file {path:?}, key 'x-incus.{key}': only plain strings, booleans and decimal integers are supported yet"
+        ));
+      }
+      serde_yaml_ng::Value::Null => {
+        return Err(anyhow!(
+          "In compose file {path:?}, key 'x-incus.{key}': null values are not supported yet; only plain strings, booleans and decimal integers are supported"
+        ));
+      }
+      serde_yaml_ng::Value::Sequence(_)
+      | serde_yaml_ng::Value::Mapping(_) => {
+        return Err(anyhow!(
+          "In compose file {path:?}, key 'x-incus.{key}': non-scalar values are not supported yet"
         ));
       }
     };
-    x_incus.insert(key, string_value);
+    out.insert(key.clone(), string_value);
   }
-  let network_driver = ext.x_incus_compose.and_then(|ic| {
-    ic.network
-      .and_then(|n| n.driver)
-      .filter(|d| !d.is_empty())
-      .or_else(|| ic.network_driver.filter(|d| !d.is_empty()))
-  });
-  Ok(ProjectCreateOptions {
-    x_incus,
-    network_driver,
-  })
+  Ok(out)
+}
+
+fn parse_x_incus_compose(
+  path: &str,
+  raw_config: &str,
+  val: &serde_yaml_ng::Value,
+) -> anyhow::Result<(Option<String>, Option<String>, bool)> {
+  if matches!(val, serde_yaml_ng::Value::Tagged(_)) {
+    return Err(anyhow!(
+      "In compose file {path:?}, key 'x-incus-compose': YAML tags are not supported yet"
+    ));
+  }
+  if matches!(val, serde_yaml_ng::Value::Null) {
+    return Ok((None, None, false));
+  }
+  let serde_yaml_ng::Value::Mapping(ic) = val else {
+    return Err(anyhow!(
+      "In compose file {path:?}, key 'x-incus-compose': expected a mapping"
+    ));
+  };
+  if has_merge_key(ic) {
+    return Err(anyhow!(
+      "In compose file {path:?}, key 'x-incus-compose.<<': YAML merge keys are not supported yet"
+    ));
+  }
+
+  let has_network = mapping_get(ic, "network").is_some();
+  let has_flat = mapping_get(ic, "network-driver").is_some();
+  if !has_network && !has_flat {
+    return Ok((None, None, false));
+  }
+
+  let mut nested_driver = None;
+  if let Some(net_val) = mapping_get(ic, "network") {
+    if matches!(net_val, serde_yaml_ng::Value::Tagged(_)) {
+      return Err(anyhow!(
+        "In compose file {path:?}, key 'x-incus-compose.network': YAML tags are not supported yet"
+      ));
+    }
+    let serde_yaml_ng::Value::Mapping(net) = net_val else {
+      return Err(anyhow!(
+        "In compose file {path:?}, key 'x-incus-compose.network': expected a mapping"
+      ));
+    };
+    if has_merge_key(net) {
+      return Err(anyhow!(
+        "In compose file {path:?}, key 'x-incus-compose.network.<<': YAML merge keys are not supported yet"
+      ));
+    }
+    if let Some(drv_val) = mapping_get(net, "driver") {
+      nested_driver = Some(parse_driver_value(
+        path,
+        "x-incus-compose.network.driver",
+        drv_val,
+      )?);
+    }
+  }
+
+  let mut flat_driver = None;
+  if let Some(drv_val) = mapping_get(ic, "network-driver") {
+    flat_driver = Some(parse_driver_value(
+      path,
+      "x-incus-compose.network-driver",
+      drv_val,
+    )?);
+  }
+
+  if let (Some(nested), Some(flat)) = (&nested_driver, &flat_driver)
+    && nested != flat
+  {
+    return Err(anyhow!(
+      "In compose file {path:?}: 'x-incus-compose.network.driver' and 'x-incus-compose.network-driver' disagree; set only one"
+    ));
+  }
+
+  validate_raw_section(raw_config, path, "x-incus-compose")?;
+
+  let has_driver = nested_driver.is_some() || flat_driver.is_some();
+  Ok((nested_driver, flat_driver, has_driver))
+}
+
+fn parse_driver_value(
+  path: &str,
+  key: &str,
+  val: &serde_yaml_ng::Value,
+) -> anyhow::Result<String> {
+  match val {
+    serde_yaml_ng::Value::Tagged(_) => Err(anyhow!(
+      "In compose file {path:?}, key '{key}': YAML tags are not supported yet"
+    )),
+    serde_yaml_ng::Value::String(s) => {
+      if s.contains('$') {
+        return Err(anyhow!(
+          "In compose file {path:?}, key '{key}': variable interpolation ('$') is not supported yet"
+        ));
+      }
+      if !matches!(s.as_str(), "auto" | "bridge" | "ovn") {
+        return Err(anyhow!(
+          "In compose file {path:?}, key '{key}': invalid network driver (expected auto, bridge or ovn)"
+        ));
+      }
+      Ok(s.clone())
+    }
+    _ => Err(anyhow!(
+      "In compose file {path:?}, key '{key}': expected a plain string (auto, bridge or ovn)"
+    )),
+  }
+}
+
+/// Checks for compose constructs that can force bridge networking or
+/// hide NAT published ports when the Incus project would get
+/// `features.networks=true` (P2). Returns `Some(reason)` to refuse on
+/// such a host, or `None` if safe.
+fn check_features_networks_compat(
+  path: &str,
+  root: &serde_yaml_ng::Mapping,
+) -> Option<String> {
+  if let Some(include) = mapping_get(root, "include") {
+    let empty = matches!(include, serde_yaml_ng::Value::Null)
+      || matches!(include, serde_yaml_ng::Value::Sequence(s) if s.is_empty());
+    if !empty {
+      return Some(format!(
+        "In compose file {path:?}, key 'include': top-level 'include' is not supported yet when the Incus project would get features.networks=true"
+      ));
+    }
+  }
+  let Some(services_val) = mapping_get(root, "services") else {
+    return None;
+  };
+  if matches!(services_val, serde_yaml_ng::Value::Null) {
+    return None;
+  }
+  let serde_yaml_ng::Value::Mapping(services) = services_val else {
+    return Some(format!(
+      "In compose file {path:?}, key 'services': cannot inspect ports for NAT compatibility when the Incus project would get features.networks=true"
+    ));
+  };
+  if has_merge_key(services) {
+    return Some(format!(
+      "In compose file {path:?}, key 'services.<<': YAML merge keys are not supported yet when the Incus project would get features.networks=true"
+    ));
+  }
+  for (svc_key, svc_val) in services {
+    let svc_name = svc_key.as_str().unwrap_or("<service>");
+    if matches!(svc_val, serde_yaml_ng::Value::Null) {
+      continue;
+    }
+    let serde_yaml_ng::Value::Mapping(svc) = svc_val else {
+      return Some(format!(
+        "In compose file {path:?}, key 'services.{svc_name}': cannot inspect service for NAT ports when the Incus project would get features.networks=true"
+      ));
+    };
+    if has_merge_key(svc) {
+      return Some(format!(
+        "In compose file {path:?}, key 'services.{svc_name}.<<': YAML merge keys are not supported yet when the Incus project would get features.networks=true"
+      ));
+    }
+    if let Some(extends) = mapping_get(svc, "extends")
+      && !matches!(extends, serde_yaml_ng::Value::Null)
+    {
+      return Some(format!(
+        "In compose file {path:?}, key 'services.{svc_name}.extends': 'extends' is not supported yet when the Incus project would get features.networks=true"
+      ));
+    }
+    let Some(ports_val) = mapping_get(svc, "ports") else {
+      continue;
+    };
+    if matches!(ports_val, serde_yaml_ng::Value::Null) {
+      continue;
+    }
+    let serde_yaml_ng::Value::Sequence(ports) = ports_val else {
+      return Some(format!(
+        "In compose file {path:?}, key 'services.{svc_name}.ports': cannot inspect ports for NAT compatibility when the Incus project would get features.networks=true"
+      ));
+    };
+    for port in ports {
+      match port {
+        // Short syntax cannot set x-incus-compose.nat.
+        serde_yaml_ng::Value::String(_) => {}
+        serde_yaml_ng::Value::Number(n)
+          if n.is_i64() || n.is_u64() => {}
+        serde_yaml_ng::Value::Mapping(port_map) => {
+          if has_merge_key(port_map) {
+            return Some(format!(
+              "In compose file {path:?}, key 'services.{svc_name}.ports': YAML merge keys in ports are not supported yet when the Incus project would get features.networks=true"
+            ));
+          }
+          let Some(ic_val) = mapping_get(port_map, "x-incus-compose")
+          else {
+            continue;
+          };
+          if matches!(ic_val, serde_yaml_ng::Value::Null) {
+            continue;
+          }
+          let serde_yaml_ng::Value::Mapping(ic_map) = ic_val else {
+            return Some(format!(
+              "In compose file {path:?}, key 'services.{svc_name}.ports[].x-incus-compose': cannot inspect port NAT setting when the Incus project would get features.networks=true"
+            ));
+          };
+          if has_merge_key(ic_map) {
+            return Some(format!(
+              "In compose file {path:?}, key 'services.{svc_name}.ports[].x-incus-compose': YAML merge keys are not supported yet when the Incus project would get features.networks=true"
+            ));
+          }
+          if let Some(nat_val) = mapping_get(ic_map, "nat") {
+            match nat_val {
+              serde_yaml_ng::Value::Bool(false) => {}
+              serde_yaml_ng::Value::Bool(true) => {
+                return Some(format!(
+                  "In compose file {path:?}, key 'services.{svc_name}.ports[].x-incus-compose.nat': published port NAT is not supported when the Incus project would get features.networks=true. Set x-incus-compose.network.driver to 'bridge' in the compose file."
+                ));
+              }
+              _ => {
+                return Some(format!(
+                  "In compose file {path:?}, key 'services.{svc_name}.ports[].x-incus-compose.nat': cannot determine port NAT setting when the Incus project would get features.networks=true"
+                ));
+              }
+            }
+          }
+        }
+        _ => {
+          return Some(format!(
+            "In compose file {path:?}, key 'services.{svc_name}.ports': cannot inspect port entry when the Incus project would get features.networks=true"
+          ));
+        }
+      }
+    }
+  }
+  None
+}
+
+/// Validates the raw YAML text of a top-level `x-incus` or
+/// `x-incus-compose` section for constructs that `serde_yaml_ng::Value`
+/// normalizes differently from Go's `yaml.v3` (standard `!!` tags,
+/// aliases `*`, leading-zero/non-decimal integers like `0755`/`0x10`,
+/// underscored numbers like `1_000`, and bare ISO dates like
+/// `2026-01-01`). Never prints the raw value in errors.
+fn validate_raw_section(
+  raw_config: &str,
+  path: &str,
+  top_key: &str,
+) -> anyhow::Result<()> {
+  let Some(section) = extract_raw_top_section(raw_config, top_key)
+  else {
+    return Err(anyhow!(
+      "In compose file {path:?}, key '{top_key}': unsupported YAML layout for '{top_key}'"
+    ));
+  };
+  scan_raw_yaml_values(&section, path, top_key)
+}
+
+fn extract_raw_top_section(
+  raw_config: &str,
+  top_key: &str,
+) -> Option<String> {
+  // First check standard block-style top-level key at column 0.
+  let mut lines = raw_config.lines().peekable();
+  let mut collected = String::new();
+  let mut found = false;
+  while let Some(line) = lines.next() {
+    if let Some(after) = strip_top_level_key(line, top_key) {
+      found = true;
+      collected.push_str(after);
+      collected.push('\n');
+      while let Some(&next) = lines.peek() {
+        let trimmed = next.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+          collected.push_str(lines.next().unwrap());
+          collected.push('\n');
+        } else if next.starts_with([' ', '\t']) {
+          collected.push_str(lines.next().unwrap());
+          collected.push('\n');
+        } else {
+          break;
+        }
+      }
+    }
+  }
+  if found {
+    return Some(collected);
+  }
+  // Fallback: top-level flow mapping `{ ..., x-incus: { ... } }`.
+  extract_flow_key_value(raw_config, top_key)
+}
+
+fn strip_top_level_key<'a>(
+  line: &'a str,
+  key: &str,
+) -> Option<&'a str> {
+  for candidate in
+    [key.to_string(), format!("\"{key}\""), format!("'{key}'")]
+  {
+    if let Some(rest) = line.strip_prefix(&candidate)
+      && let Some(after_colon) =
+        rest.trim_start_matches(' ').strip_prefix(':')
+      && (after_colon.is_empty()
+        || after_colon.starts_with([' ', '\t', '#']))
+    {
+      return Some(after_colon);
+    }
+  }
+  None
+}
+
+fn extract_flow_key_value(
+  raw_config: &str,
+  key: &str,
+) -> Option<String> {
+  let bytes = raw_config.as_bytes();
+  let mut i = 0;
+  let mut in_single = false;
+  let mut in_double = false;
+  while i < bytes.len() {
+    let b = bytes[i];
+    if in_single {
+      if b == b'\'' {
+        if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+          i += 2;
+          continue;
+        }
+        in_single = false;
+      }
+      i += 1;
+      continue;
+    }
+    if in_double {
+      if b == b'\\' {
+        i += 2;
+        continue;
+      }
+      if b == b'"' {
+        in_double = false;
+      }
+      i += 1;
+      continue;
+    }
+    if b == b'#' {
+      while i < bytes.len() && bytes[i] != b'\n' {
+        i += 1;
+      }
+      continue;
+    }
+    if b == b'\'' {
+      in_single = true;
+      i += 1;
+      continue;
+    }
+    if b == b'"' {
+      in_double = true;
+      i += 1;
+      continue;
+    }
+    if raw_config[i..].starts_with(key) {
+      let prev_ok = i == 0
+        || matches!(
+          bytes[i - 1],
+          b'{' | b',' | b' ' | b'\t' | b'\n' | b'\r'
+        );
+      let after_key = &raw_config[i + key.len()..];
+      if prev_ok
+        && let Some(after_colon) =
+          after_key.trim_start_matches(' ').strip_prefix(':')
+      {
+        // Take balanced braces/brackets until top-level `,` or `}`.
+        let mut depth = 0i32;
+        let mut s_single = false;
+        let mut s_double = false;
+        let mut end = after_colon.len();
+        let ab = after_colon.as_bytes();
+        let mut j = 0;
+        while j < ab.len() {
+          let c = ab[j];
+          if s_single {
+            if c == b'\'' {
+              if j + 1 < ab.len() && ab[j + 1] == b'\'' {
+                j += 2;
+                continue;
+              }
+              s_single = false;
+            }
+            j += 1;
+            continue;
+          }
+          if s_double {
+            if c == b'\\' {
+              j += 2;
+              continue;
+            }
+            if c == b'"' {
+              s_double = false;
+            }
+            j += 1;
+            continue;
+          }
+          match c {
+            b'\'' => s_single = true,
+            b'"' => s_double = true,
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => {
+              if depth == 0 {
+                end = j;
+                break;
+              }
+              depth -= 1;
+            }
+            b',' if depth == 0 => {
+              end = j;
+              break;
+            }
+            _ => {}
+          }
+          j += 1;
+        }
+        return Some(after_colon[..end].to_string());
+      }
+    }
+    i += 1;
+  }
+  None
+}
+
+fn scan_raw_yaml_values(
+  section: &str,
+  path: &str,
+  top_key: &str,
+) -> anyhow::Result<()> {
+  let bytes = section.as_bytes();
+  let mut i = 0;
+  let mut expect_value = true;
+  let mut flow_depth = 0usize;
+  let mut line_start = true;
+  let mut block_scalar_indent: Option<usize> = None;
+
+  while i < bytes.len() {
+    if let Some(min_indent) = block_scalar_indent {
+      // Consume indented block scalar body lines (always plain strings).
+      let start = i;
+      let mut indent = 0;
+      while i < bytes.len() && bytes[i] == b' ' {
+        indent += 1;
+        i += 1;
+      }
+      if i < bytes.len() && bytes[i] == b'\n' {
+        i += 1;
+        continue;
+      }
+      if indent >= min_indent {
+        while i < bytes.len() && bytes[i] != b'\n' {
+          i += 1;
+        }
+        if i < bytes.len() {
+          i += 1;
+        }
+        continue;
+      }
+      // Block scalar ended; rewind to start of this line.
+      block_scalar_indent = None;
+      i = start;
+      line_start = true;
+      expect_value = false;
+    }
+
+    let b = bytes[i];
+    if b == b'\n' || b == b'\r' {
+      i += 1;
+      line_start = true;
+      if flow_depth == 0 {
+        expect_value = false;
+      }
+      continue;
+    }
+    if b == b' ' || b == b'\t' {
+      i += 1;
+      continue;
+    }
+    if b == b'#' {
+      while i < bytes.len() && bytes[i] != b'\n' {
+        i += 1;
+      }
+      continue;
+    }
+    line_start = false;
+
+    match b {
+      b'\'' => {
+        i += 1;
+        while i < bytes.len() {
+          if bytes[i] == b'\'' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+              i += 2;
+              continue;
+            }
+            i += 1;
+            break;
+          }
+          i += 1;
+        }
+      }
+      b'"' => {
+        i += 1;
+        while i < bytes.len() {
+          if bytes[i] == b'\\' {
+            i += 2;
+            continue;
+          }
+          if bytes[i] == b'"' {
+            i += 1;
+            break;
+          }
+          i += 1;
+        }
+      }
+      b'{' | b'[' => {
+        flow_depth += 1;
+        expect_value = false;
+        i += 1;
+      }
+      b'}' | b']' => {
+        flow_depth = flow_depth.saturating_sub(1);
+        expect_value = false;
+        i += 1;
+      }
+      b',' => {
+        expect_value = false;
+        i += 1;
+      }
+      b':' => {
+        expect_value = true;
+        i += 1;
+      }
+      b'|' | b'>' if expect_value && flow_depth == 0 => {
+        // Block scalar header: skip to end of line, then skip indented body.
+        let line_indent = current_line_indent(section, i);
+        while i < bytes.len() && bytes[i] != b'\n' {
+          i += 1;
+        }
+        if i < bytes.len() {
+          i += 1;
+        }
+        block_scalar_indent = Some(line_indent + 1);
+      }
+      _ => {
+        // Read an unquoted scalar token.
+        let start = i;
+        while i < bytes.len() {
+          let c = bytes[i];
+          if matches!(
+            c,
+            b'\n' | b'\r' | b'#' | b',' | b'{' | b'}' | b'[' | b']'
+          ) {
+            break;
+          }
+          if c == b':'
+            && (i + 1 >= bytes.len()
+              || matches!(
+                bytes[i + 1],
+                b' ' | b'\t' | b'\n' | b'\r' | b',' | b'}' | b']'
+              ))
+          {
+            break;
+          }
+          i += 1;
+        }
+        let token = section[start..i].trim();
+        if token.is_empty() {
+          continue;
+        }
+        if token.starts_with('!') {
+          return Err(anyhow!(
+            "In compose file {path:?}, key '{top_key}': YAML tags are not supported yet"
+          ));
+        }
+        if token.starts_with('*') {
+          return Err(anyhow!(
+            "In compose file {path:?}, key '{top_key}': YAML aliases are not supported yet"
+          ));
+        }
+        if expect_value
+          && let Some(kind) = is_ambiguous_unquoted_scalar(token)
+        {
+          return Err(anyhow!(
+            "In compose file {path:?}, key '{top_key}': {kind} values are not supported yet; use a quoted string, boolean or plain decimal integer"
+          ));
+        }
+      }
+    }
+  }
+  let _ = line_start;
+  Ok(())
+}
+
+fn current_line_indent(s: &str, pos: usize) -> usize {
+  let line_begin = s[..pos].rfind('\n').map_or(0, |idx| idx + 1);
+  s[line_begin..pos]
+    .bytes()
+    .take_while(|&b| b == b' ')
+    .count()
+}
+
+fn is_ambiguous_unquoted_scalar(token: &str) -> Option<&'static str> {
+  // Check if any whitespace-separated leading tag/alias snuck in.
+  let first = token.split_whitespace().next()?;
+  if first.starts_with('!') {
+    return Some("YAML tag");
+  }
+  if first.starts_with('*') {
+    return Some("YAML alias");
+  }
+  let rest = token
+    .strip_prefix('+')
+    .or_else(|| token.strip_prefix('-'))
+    .unwrap_or(token);
+  if rest.starts_with('0') && rest.len() > 1 {
+    let second = rest.as_bytes()[1];
+    if second.is_ascii_digit() {
+      return Some("leading-zero integer");
+    }
+    if matches!(second, b'o' | b'O' | b'x' | b'X' | b'b' | b'B') {
+      return Some("non-decimal integer");
+    }
+  }
+  if rest.contains('_')
+    && rest.starts_with(|c: char| c.is_ascii_digit())
+    && rest
+      .chars()
+      .all(|c| c.is_ascii_digit() || matches!(c, '_' | '.'))
+  {
+    return Some("underscored number");
+  }
+  if looks_like_bare_date(token) {
+    return Some("bare date/timestamp");
+  }
+  None
+}
+
+fn looks_like_bare_date(s: &str) -> bool {
+  let bytes = s.as_bytes();
+  if bytes.len() < 8 {
+    return false;
+  }
+  if !bytes[0..4].iter().all(u8::is_ascii_digit) || bytes[4] != b'-' {
+    return false;
+  }
+  let mut idx = 5;
+  let month_start = idx;
+  while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+    idx += 1;
+  }
+  let month_len = idx - month_start;
+  if !(1..=2).contains(&month_len)
+    || idx >= bytes.len()
+    || bytes[idx] != b'-'
+  {
+    return false;
+  }
+  idx += 1;
+  let day_start = idx;
+  while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+    idx += 1;
+  }
+  let day_len = idx - day_start;
+  if !(1..=2).contains(&day_len) {
+    return false;
+  }
+  idx == bytes.len() || matches!(bytes[idx], b'T' | b't' | b' ')
 }
 
 /// What a Stack sets which isn't supported on Incus yet. Ignoring it
@@ -627,7 +1558,7 @@ async fn execute_inner(
     Ownership::Missing if command == "down" => {
       // Removed outside of Komodo, or never deployed. incus-compose
       // would create the project to take it down.
-      record::forget(project)?;
+      record::forget(&client, project).await?;
       return Ok(Log::simple(
         "",
         format!(
@@ -1304,5 +2235,76 @@ mod tests {
         env.iter().any(|(k, v)| (k.as_str(), v.as_str()) == pair)
       );
     }
+  }
+
+  #[test]
+  fn env_network_driver_and_config_dir_overrides_are_checked() {
+    let dir = crate::test_dir::test_dir("incus-pre-post");
+    let compose = dir.join("compose.yaml");
+    std::fs::write(&compose, "services: {}\n").unwrap();
+    let files = ComposeFiles {
+      directory: dir.display().to_string(),
+      files: vec![compose.display().to_string()],
+      env_files: Vec::new(),
+    };
+
+    // INCUS_COMPOSE_NETWORK_DRIVER sets refuse_if_features_networks.
+    let opts = load_project_create_options_with(
+      &files,
+      &[],
+      Some("bridge"),
+      None,
+    )
+    .unwrap();
+    assert!(
+      opts
+        .refuse_if_features_networks
+        .as_deref()
+        .is_some_and(|r| r.contains("INCUS_COMPOSE_NETWORK_DRIVER"))
+    );
+
+    // Config dir with local_pre.yaml without x-incus/driver is allowed.
+    let conf = dir.join("conf");
+    std::fs::create_dir_all(&conf).unwrap();
+    std::fs::write(conf.join("local_pre.yaml"), "services: {}\n")
+      .unwrap();
+    load_project_create_options_with(&files, &[], None, Some(&conf))
+      .unwrap();
+
+    // local_pre.yaml with x-incus is refused, naming file and key.
+    std::fs::write(
+      conf.join("local_pre.yaml"),
+      "x-incus:\n  user.secret: hunter2\n",
+    )
+    .unwrap();
+    let e = load_project_create_options_with(
+      &files,
+      &[],
+      None,
+      Some(&conf),
+    )
+    .unwrap_err();
+    let msg = e.to_string();
+    assert!(msg.contains("local_pre.yaml"), "{msg}");
+    assert!(msg.contains("x-incus"), "{msg}");
+    assert!(!msg.contains("hunter2"), "{msg}");
+    std::fs::remove_file(conf.join("local_pre.yaml")).unwrap();
+
+    // _post.yaml with network driver is refused.
+    std::fs::write(
+      conf.join("_post.yaml"),
+      "x-incus-compose:\n  network-driver: bridge\n",
+    )
+    .unwrap();
+    let e = load_project_create_options_with(
+      &files,
+      &[],
+      None,
+      Some(&conf),
+    )
+    .unwrap_err();
+    let msg = e.to_string();
+    assert!(msg.contains("_post.yaml"), "{msg}");
+    assert!(msg.contains("x-incus-compose"), "{msg}");
   }
 }

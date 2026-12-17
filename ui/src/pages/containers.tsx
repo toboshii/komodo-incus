@@ -69,7 +69,7 @@ export default function Containers() {
   // A stable empty list while loading, for the table memo below.
   const containers = useMemo(() => containersData ?? [], [containersData]);
 
-  const servers = useRead("ListServers", {}).data;
+  const servers = useRead("ListServers", { limit: 0 }).data;
   const incusServers = useMemo(() => incusServerIds(servers), [servers]);
   const hasSelectable = useMemo(
     () => hasSelectableContainers(containers, incusServers),
@@ -116,7 +116,10 @@ export default function Containers() {
                   dockerSelectKey(server_id, name),
                 state: selectionState,
                 canSelectRow: (row) =>
-                  !incusServers.has(row.original.server_id ?? ""),
+                  Boolean(
+                    incusServers &&
+                      !incusServers.has(row.original.server_id ?? ""),
+                  ),
               }
             : undefined
         }

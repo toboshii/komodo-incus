@@ -51,7 +51,10 @@ export function allowImageDelete(incus: boolean): boolean {
   return !incus;
 }
 
-/** The IDs of Servers running Incus rather than Docker. */
+/**
+ * The IDs of Servers running Incus rather than Docker, or `undefined`
+ * while the full Server list has not been loaded yet.
+ */
 export function incusServerIds(
   servers:
     | readonly {
@@ -59,9 +62,12 @@ export function incusServerIds(
         info: { container_runtime?: Types.ContainerRuntime };
       }[]
     | undefined,
-): Set<string> {
+): Set<string> | undefined {
+  if (!servers) {
+    return undefined;
+  }
   const ids = new Set<string>();
-  for (const server of servers ?? []) {
+  for (const server of servers) {
     if (isIncusRuntime(server.info.container_runtime)) {
       ids.add(server.id);
     }
@@ -72,11 +78,15 @@ export function incusServerIds(
 /**
  * Whether any container row on a multi-server table belongs to a
  * non-Incus Server and can therefore be selected for batch actions.
+ * Returns `false` until the full Server list is loaded.
  */
 export function hasSelectableContainers(
   containers: readonly { server_id?: string }[],
-  incusServers: ReadonlySet<string>,
+  incusServers: ReadonlySet<string> | undefined,
 ): boolean {
+  if (!incusServers) {
+    return false;
+  }
   return containers.some(
     (container) => !incusServers.has(container.server_id ?? ""),
   );
@@ -84,13 +94,17 @@ export function hasSelectableContainers(
 
 /**
  * Selection keys for only the selectable (non-Incus) container rows on
- * the global Containers page.
+ * the global Containers page. Returns an empty list until the full
+ * Server list is loaded.
  */
 export function selectableContainerKeys(
   containers: readonly { server_id?: string; name: string }[],
-  incusServers: ReadonlySet<string>,
+  incusServers: ReadonlySet<string> | undefined,
   selectKey: (serverId: string | undefined, name: string) => string,
 ): string[] {
+  if (!incusServers) {
+    return [];
+  }
   return containers
     .filter((container) => !incusServers.has(container.server_id ?? ""))
     .map(({ server_id, name }) => selectKey(server_id, name));

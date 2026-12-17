@@ -67,7 +67,7 @@ test("global Containers page excludes Incus rows from selection and batch action
     { id: "s-unknown", info: {} },
   ]);
   assert.deepEqual([...incusServers], ["s-incus"]);
-  assert.deepEqual([...incusServerIds(undefined)], []);
+  assert.equal(incusServerIds(undefined), undefined);
 
   const onlyIncus = [{ server_id: "s-incus", name: "app-web-1" }];
   assert.equal(hasSelectableContainers(onlyIncus, incusServers), false);
@@ -80,6 +80,13 @@ test("global Containers page excludes Incus rows from selection and batch action
     { server_id: "s-incus", name: "app-web-1" },
     { server_id: "s-docker", name: "nginx" },
   ];
+  // Until the full Server list is loaded, no rows are selectable.
+  assert.equal(hasSelectableContainers(mixed, undefined), false);
+  assert.deepEqual(
+    selectableContainerKeys(mixed, undefined, (s, n) => `${s} ${n}`),
+    [],
+  );
+
   assert.equal(hasSelectableContainers(mixed, incusServers), true);
   assert.deepEqual(
     selectableContainerKeys(mixed, incusServers, (s, n) => `${s} ${n}`),
@@ -122,10 +129,16 @@ test("UI components wire Incus runtime guards", () => {
   );
   assert.match(containersSection, /selectOptions=\{\s*canSelect\s*\?/);
 
-  // Global Containers page hides batch actions and disables selection for Incus rows.
+  // Global Containers page loads every Server (limit: 0), hides batch
+  // actions until loaded / when only Incus rows exist, and disables
+  // selection for Incus rows.
   const containersPage = readFileSync(
     new URL("../pages/containers.tsx", import.meta.url),
     "utf8",
+  );
+  assert.match(
+    containersPage,
+    /const servers = useRead\("ListServers",\s*\{\s*limit:\s*0\s*\}\)\.data;/,
   );
   assert.match(
     containersPage,
@@ -143,9 +156,10 @@ test("UI components wire Incus runtime guards", () => {
     containersPage,
     /\{hasSelectable && <DockerBatchExecutions type="Container" \/>\}/,
   );
+  assert.match(containersPage, /selectOptions=\{\s*hasSelectable\s*\?/);
   assert.match(
     containersPage,
-    /canSelectRow: \(row\) =>\s*!incusServers\.has\(row\.original\.server_id \?\? ""\)/,
+    /canSelectRow: \(row\) =>\s*Boolean\(\s*incusServers &&\s*!incusServers\.has\(row\.original\.server_id \?\? ""\),\s*\)/,
   );
 
   // Server Images tab hides batch delete and row selection on Incus.
