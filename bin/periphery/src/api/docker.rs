@@ -191,6 +191,15 @@ impl Resolve<crate::api::Args> for PruneImages {
     self,
     args: &crate::api::Args,
   ) -> anyhow::Result<Log> {
+    // Sent every day to every Server with `auto_prune`.
+    if crate::incus::enabled() {
+      return Ok(Log::simple(
+        "Prune Images",
+        String::from(
+          "Images are not pruned on an Incus Server. Nothing was done.",
+        ),
+      ));
+    }
     let command = String::from("docker image prune -a -f");
     Ok(
       run_komodo_standard_command(

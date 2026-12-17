@@ -277,6 +277,22 @@ pub async fn update_swarm_stack_cache(
   }
 }
 
+/// Whether the container is one of the service: by the service
+/// Periphery tells it is of, else by its name
+/// ([service_container_matches]). Told without a project, the
+/// service isn't taken: every Stack can have a `web`.
+fn is_service_container(
+  names: &StackServiceNames,
+  container: &ContainerListItem,
+) -> bool {
+  match (&container.compose_project, &container.compose_service) {
+    (Some(project), Some(service)) if !project.is_empty() => {
+      *service == names.service_name
+    }
+    _ => service_container_matches(names, &container.name),
+  }
+}
+
 pub async fn update_server_stack_cache(
   stacks: Vec<Stack>,
   containers: &[ContainerListItem],
@@ -299,7 +315,7 @@ pub async fn update_server_stack_cache(
       |names: &StackServiceNames,
        declared: bool,
        container: &ContainerListItem| {
-        service_container_matches(names, &container.name)
+        is_service_container(names, container)
           && own
             .is_own(declared, container.compose_project.as_deref())
       };
@@ -652,6 +668,35 @@ mod tests {
       (
         StackState::Running,
         listed(&[("a", true), ("b", true), ("c", false)])
+      )
+    );
+  }
+
+  /// Incus changes some names. The service Periphery tells wins over
+  /// the name, and only counts in the project of the Stack.
+  #[tokio::test]
+  async fn a_container_is_taken_by_the_service_it_tells() {
+    let of = |project: Option<&str>, service: &str, name: &str| {
+      ContainerListItem {
+        compose_service: Some(service.to_string()),
+        ..running_of(project, name)
+      }
+    };
+    let containers = [
+      // Not told the project of: by its name, which is no service's.
+      of(None, "a", "hash-0"),
+      // Of another project.
+      of(Some("other"), "a", "hash-1"),
+      of(Some("app"), "a", "hash-2"),
+      // Named like `b`, but of service `c`.
+      of(Some("app"), "c", "app-b-1"),
+    ];
+    let stack = stack("told", &["a", "b"], &["a", "b"]);
+    assert_eq!(
+      taken_on_server(stack, &containers).await,
+      (
+        StackState::Unhealthy,
+        taken(&[("a", Some("hash-2")), ("b", None)])
       )
     );
   }

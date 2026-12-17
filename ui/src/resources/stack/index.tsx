@@ -16,6 +16,7 @@ import {
 } from "./executions";
 import { useSwarm } from "@/resources/swarm";
 import { useServer } from "@/resources/server";
+import { RuntimeBadge } from "@/resources/server/runtime";
 import {
   ActionIcon,
   Box,
@@ -184,6 +185,10 @@ export const StackComponents: RequiredResourceComponents<
           <Text>Unknown</Text>
         </Group>
       );
+    },
+    Runtime: ({ id }) => {
+      const info = useStack(id)?.info;
+      return <RuntimeBadge serverId={info?.server_id} />;
     },
     Source: ({ id }) => {
       const info = useStack(id)?.info;

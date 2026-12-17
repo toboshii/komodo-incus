@@ -46,6 +46,7 @@ import { AccountSelectorConfig } from "@/components/config/account-selector";
 import LinkedRepo from "@/components/config/linked-repo";
 import { DEFAULT_STACK_FILE_CONTENTS, useFullStack } from "..";
 import { ReactNode } from "react";
+import { useIsIncusServer } from "@/resources/server/runtime";
 import WebhookBuilder from "@/components/webhook/builder";
 import CopyWebhookUrl from "@/components/webhook/copy-url";
 
@@ -103,6 +104,12 @@ export default function StackConfig({
     readOnly: !canWrite,
   });
   const { mutateAsync } = useWrite("UpdateStack");
+  const incus = useIsIncusServer(
+    (update.swarm_id ?? config?.swarm_id)
+      ? undefined
+      : (update.server_id ?? config?.server_id),
+  );
+  const compose = incus ? "incus-compose" : "docker compose";
   const { getIntegration } = useWebhookIntegrations();
   const [idOrName] = useWebhookIdOrName();
 
@@ -188,7 +195,7 @@ export default function StackConfig({
 
   const environment: ConfigGroupArgs<Types.StackConfig> = {
     label: "Environment",
-    description: `Pass these variables to the docker ${currSwarmId ? "stack" : "compose"} command`,
+    description: `Pass these variables to the ${currSwarmId ? "docker stack" : compose} command`,
     actions: (
       <ShowHideButton
         show={show.env}
@@ -483,7 +490,7 @@ export default function StackConfig({
           label: "Pre Pull Images",
           hidden: !!currSwarmId,
           description:
-            "Run 'docker compose pull --ignore-buildable' before redeploying the Stack. Services with a 'build' section are skipped. Otherwise, use 'pull_policy' in docker compose file. Auto Update always pulls, regardless of this setting.",
+            `Run '${compose} pull --ignore-buildable' before redeploying the Stack. Services with a 'build' section are skipped. Otherwise, use 'pull_policy' in docker compose file. Auto Update always pulls, regardless of this setting.`,
         },
       },
     },
@@ -495,13 +502,13 @@ export default function StackConfig({
         run_build: {
           label: "Pre Build Images",
           description:
-            "Run 'docker compose build' before redeploying the Stack. Otherwise, can use '--build' as an Extra Arg.",
+            `Run '${compose} build' before redeploying the Stack. Otherwise, can use '--build' as an Extra Arg.`,
         },
         build_extra_args: (value, set) =>
           runBuild && (
             <ConfigItem
               label="Build Extra Args"
-              description="Add extra args inserted after 'docker compose build'"
+              description={`Add extra args inserted after '${compose} build'`}
             >
               {!disabled && (
                 <AddExtraArg
@@ -538,13 +545,15 @@ export default function StackConfig({
           label: "Force Recreate",
           description: currSwarmId
             ? "Run 'docker service update --force' on every service after the deploy, restarting them (rolling) even when their spec is unchanged."
-            : "Add '--force-recreate' to 'docker compose up', recreating the containers even when the compose config and images are unchanged. Unlike Destroy Before Deploy, the network and anonymous volumes are kept.",
+            : incus
+              ? "Add '--recreate' to 'incus-compose up', recreating the containers even when the compose config and images are unchanged. It takes the containers down first, so they are gone for longer than with Docker."
+              : "Add '--force-recreate' to 'docker compose up', recreating the containers even when the compose config and images are unchanged. Unlike Destroy Before Deploy, the network and anonymous volumes are kept.",
         },
         destroy_before_deploy: {
           label: "Destroy Before Deploy",
           description: currSwarmId
             ? "Run 'docker stack rm' before redeploying the Stack."
-            : "Run 'docker compose down' before redeploying the Stack. Note: a partial (per service) deploy removes just the given services ('compose rm -sf'), keeping the project network and any services which 'depends_on' them running.",
+            : `Run '${compose} down' before redeploying the Stack. Note: a partial (per service) deploy removes just the given services${incus ? "" : " ('compose rm -sf')"}, keeping the project network and any services which 'depends_on' them running.`,
         },
       },
     },
@@ -555,7 +564,7 @@ export default function StackConfig({
         pre_deploy: (value, set) => (
           <ConfigItem
             label="Pre Deploy"
-            description="Execute a shell command before running docker compose up. The 'path' is relative to the Run Directory"
+            description={`Execute a shell command before running ${compose} up. The 'path' is relative to the Run Directory`}
           >
             <SystemCommand
               value={value}
@@ -573,7 +582,7 @@ export default function StackConfig({
         post_deploy: (value, set) => (
           <ConfigItem
             label="Post Deploy"
-            description="Execute a shell command after running docker compose up. The 'path' is relative to the Run Directory"
+            description={`Execute a shell command after running ${compose} up. The 'path' is relative to the Run Directory`}
           >
             <SystemCommand
               value={value}
@@ -586,7 +595,9 @@ export default function StackConfig({
     },
     {
       label: "Wrapper",
-      description: "Optional wrapper for secrets management tools.",
+      description: incus
+        ? "Not supported yet on an Incus Server: the Stack doesn't deploy with one."
+        : "Optional wrapper for secrets management tools.",
       fields: {
         compose_cmd_wrapper: (value, set) => (
           <MonacoEditor
@@ -709,7 +720,7 @@ export default function StackConfig({
             file_paths: (value, set) => (
               <ConfigList
                 label="File Paths"
-                description="Add files to include using 'docker compose -f'. If empty, uses 'compose.yaml'. Relative to 'Run Directory'."
+                description={`Add files to include using '${compose} -f'. If empty, uses 'compose.yaml'. Relative to 'Run Directory'.`}
                 field="file_paths"
                 values={value ?? []}
                 set={set}
@@ -827,7 +838,7 @@ export default function StackConfig({
             file_paths: (value, set) => (
               <ConfigList
                 label="File Paths"
-                description="Add files to include using 'docker compose -f'. If empty, uses 'compose.yaml'. Relative to 'Run Directory'."
+                description={`Add files to include using '${compose} -f'. If empty, uses 'compose.yaml'. Relative to 'Run Directory'.`}
                 field="file_paths"
                 values={value ?? []}
                 set={set}

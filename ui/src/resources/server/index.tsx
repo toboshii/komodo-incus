@@ -10,7 +10,8 @@ import NewResource from "@/resources/new";
 import { ConfirmButton, CopyButton, hexColorByIntention } from "mogh_ui";
 import { Prune } from "./executions";
 import ServerVersion from "./version";
-import { Box, Group, HoverCard } from "@mantine/core";
+import ServerRuntime, { useIsIncusServer } from "./runtime";
+import { Box, Group, HoverCard, Text } from "@mantine/core";
 import ConfirmServerPubkey from "./confirm-pubkey";
 import ServerTabs from "./tabs";
 import { fmtUpperCamelcase } from "mogh_ui";
@@ -155,6 +156,7 @@ export const ServerComponents: RequiredResourceComponents<
   },
   Info: {
     ServerVersion,
+    ServerRuntime,
     PublicIp: ({ id }) => {
       const publicIp = useServer(id)?.info.public_ip;
       // A copy button (a keyboard target, and mogh_ui's clipboard
@@ -296,8 +298,15 @@ export const ServerComponents: RequiredResourceComponents<
   },
 
   Executions: {
+    IncusNote: ({ id }) =>
+      useIsIncusServer(id) ? (
+        <Text c="dimmed">
+          Containers on an Incus Server are managed through their Stacks.
+        </Text>
+      ) : null,
     StartAll: ({ id }) => {
       const server = useServer(id);
+      const incus = useIsIncusServer(id);
       const { mutate, isPending } = useExecute("StartAllContainers");
       const starting = useRead(
         "GetServerActionState",
@@ -311,7 +320,7 @@ export const ServerComponents: RequiredResourceComponents<
           (container) =>
             container.state === Types.ContainerStateStatusEnum.Running,
         ) ?? true;
-      if (dontShow) {
+      if (dontShow || incus) {
         return null;
       }
       const pending = isPending || !!starting;
@@ -330,6 +339,7 @@ export const ServerComponents: RequiredResourceComponents<
     },
     RestartAll: ({ id }) => {
       const server = useServer(id);
+      const incus = useIsIncusServer(id);
       const { mutateAsync: restart, isPending } = useExecute(
         "RestartAllContainers",
       );
@@ -340,7 +350,8 @@ export const ServerComponents: RequiredResourceComponents<
       ).data?.restarting_containers;
       const pending = isPending || !!restarting;
       return (
-        server && (
+        server &&
+        !incus && (
           <ConfirmModalWithDisable
             confirmText={server?.name}
             icon={<ICONS.Restart size="1rem" />}
@@ -355,6 +366,7 @@ export const ServerComponents: RequiredResourceComponents<
     },
     PauseAll: ({ id }) => {
       const server = useServer(id);
+      const incus = useIsIncusServer(id);
       const { mutateAsync: pause, isPending } =
         useExecute("PauseAllContainers");
       const pausing = useRead(
@@ -369,7 +381,7 @@ export const ServerComponents: RequiredResourceComponents<
           (container) =>
             container.state !== Types.ContainerStateStatusEnum.Running,
         ) ?? true;
-      if (dontShow) {
+      if (dontShow || incus) {
         return null;
       }
       const pending = isPending || !!pausing;
@@ -389,6 +401,7 @@ export const ServerComponents: RequiredResourceComponents<
     },
     UnpauseAll: ({ id }) => {
       const server = useServer(id);
+      const incus = useIsIncusServer(id);
       const { mutateAsync: unpause, isPending } = useExecute(
         "UnpauseAllContainers",
       );
@@ -404,7 +417,7 @@ export const ServerComponents: RequiredResourceComponents<
           (container) =>
             container.state !== Types.ContainerStateStatusEnum.Paused,
         ) ?? true;
-      if (dontShow) {
+      if (dontShow || incus) {
         return null;
       }
       const pending = isPending || !!unpausing;
@@ -423,6 +436,7 @@ export const ServerComponents: RequiredResourceComponents<
     },
     StopAll: ({ id }) => {
       const server = useServer(id);
+      const incus = useIsIncusServer(id);
       const { mutateAsync: stop, isPending } = useExecute("StopAllContainers");
       const stopping = useRead(
         "GetServerActionState",
@@ -431,7 +445,8 @@ export const ServerComponents: RequiredResourceComponents<
       ).data?.stopping_containers;
       const pending = isPending || !!stopping;
       return (
-        server && (
+        server &&
+        !incus && (
           <ConfirmModalWithDisable
             confirmText={server.name}
             icon={<ICONS.Stop size="1rem" />}

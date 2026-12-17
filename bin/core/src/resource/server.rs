@@ -144,6 +144,9 @@ impl super::KomodoResource for Server {
         public_ip,
         terminals_disabled,
         container_terminals_disabled,
+        container_runtime: periphery_info
+          .map(|info| info.container_runtime)
+          .unwrap_or_default(),
       },
     }
   }

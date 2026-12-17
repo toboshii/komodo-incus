@@ -270,6 +270,7 @@ fn cases() -> Vec<(&'static str, Alert)> {
       alert(
         OK,
         AlertData::ServerDockerUnavailable {
+runtime: Default::default(),
           id: s("server-id"),
           name: s("web-1"),
           region: some("us-east-1"),
@@ -282,6 +283,7 @@ fn cases() -> Vec<(&'static str, Alert)> {
       alert(
         CRITICAL,
         AlertData::ServerDockerUnavailable {
+runtime: Default::default(),
           id: s("server-id"),
           name: s("web-1"),
           region: some("us-east-1"),
@@ -302,6 +304,7 @@ fn cases() -> Vec<(&'static str, Alert)> {
       alert(
         CRITICAL,
         AlertData::ServerDockerUnavailable {
+          runtime: Default::default(),
           id: s("server-id"),
           name: s("web-1"),
           region: None,
@@ -326,6 +329,7 @@ fn cases() -> Vec<(&'static str, Alert)> {
       alert(
         CRITICAL,
         AlertData::ServerDockerUnavailable {
+runtime: Default::default(),
           id: s("server-id"),
           name: s("web-1"),
           region: None,

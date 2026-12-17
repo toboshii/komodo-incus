@@ -1,0 +1,421 @@
+//! Which Incus projects are Komodo's, and the files they were
+//! deployed from.
+//!
+//! incus-compose adopts an existing Incus project of the same name
+//! without asking who made it, and needs the compose files for every
+//! command. So Periphery writes a record at each deploy, and touches
+//! no project without one.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, anyhow};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::config::periphery_config;
+
+use super::client::{IncusClient, IncusProject};
+
+/// The config key of an Incus project which holds the id of its
+/// deploy record. It tells the project Komodo created from one made
+/// by hand later, under the same name.
+const RECORD_KEY: &str = "user.komodo.record";
+
+/// Projects incus-compose and Incus use themselves.
+const RESERVED: [&str; 3] =
+  ["default", "incus-compose", "incus-compose-cache"];
+
+/// The files incus-compose is given for a project. Absolute paths.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ComposeFiles {
+  /// The directory of the first compose file: relative paths in the
+  /// files are relative to it.
+  pub directory: String,
+  pub files: Vec<String>,
+  pub env_files: Vec<String>,
+}
+
+impl ComposeFiles {
+  /// The files which aren't on the host any more.
+  pub fn missing(&self) -> Vec<&str> {
+    self
+      .files
+      .iter()
+      .chain(&self.env_files)
+      .map(String::as_str)
+      .filter(|path| !Path::new(path).exists())
+      .collect()
+  }
+}
+
+/// Holds no secret values: the env files are named, not read.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeployRecord {
+  pub id: String,
+  /// The compose project, as Core names it.
+  pub project: String,
+  /// The Incus project, see [incus_project_name].
+  pub incus_project: String,
+  /// Whether the Incus project was marked with the id. Not yet when
+  /// the first deploy stopped before that.
+  pub marked: bool,
+  #[serde(flatten)]
+  pub files: ComposeFiles,
+  pub incus_compose_version: Option<String>,
+  pub deployed_at: i64,
+}
+
+impl DeployRecord {
+  /// Whether `project` is the Incus project of this record.
+  pub fn owns(&self, project: &IncusProject) -> bool {
+    if project.name != self.incus_project {
+      return false;
+    }
+    match project.config.get(RECORD_KEY) {
+      Some(id) => *id == self.id,
+      None => !self.marked,
+    }
+  }
+}
+
+/// The Incus project incus-compose uses for a compose project, as
+/// its `SanitizeProjectName` changes it.
+pub fn incus_project_name(project: &str) -> anyhow::Result<String> {
+  let valid = project.starts_with(|c: char| {
+    c.is_ascii_lowercase() || c.is_ascii_digit()
+  }) && project.chars().all(|c| {
+    c.is_ascii_lowercase()
+      || c.is_ascii_digit()
+      || matches!(c, '_' | '-')
+  });
+  if !valid {
+    return Err(anyhow!(
+      "Invalid project name {project:?}: only lowercase letters, digits, - and _ are allowed, starting with a letter or digit"
+    ));
+  }
+  // The slug library merges dashes and trims, then `_` becomes `-`.
+  let mut name = String::with_capacity(project.len());
+  for c in project.chars() {
+    if c != '-' || !name.ends_with('-') {
+      name.push(c);
+    }
+  }
+  let name = name.trim_matches(['-', '_']).replace('_', "-");
+  if RESERVED.contains(&name.as_str()) {
+    return Err(anyhow!(
+      "The project name {project:?} is reserved by Incus. Set another project name on the Stack."
+    ));
+  }
+  Ok(name)
+}
+
+/// What a project on the host is to Komodo.
+#[derive(Debug)]
+pub enum Ownership {
+  /// Komodo's, and it exists in Incus.
+  Own(DeployRecord),
+  /// It doesn't exist in Incus.
+  Missing,
+}
+
+/// Looks up a compose project. Fails when a project of its name
+/// exists in Incus which Komodo didn't create: it must not be
+/// changed.
+pub async fn ownership(
+  client: &IncusClient,
+  project: &str,
+) -> anyhow::Result<Ownership> {
+  let name = incus_project_name(project)?;
+  let record = read(&records_dir(), &name)?;
+  let existing = client.project(&name).await?;
+  decide(project, &name, record, existing.as_ref())
+}
+
+fn decide(
+  project: &str,
+  name: &str,
+  record: Option<DeployRecord>,
+  existing: Option<&IncusProject>,
+) -> anyhow::Result<Ownership> {
+  let Some(existing) = existing else {
+    return Ok(Ownership::Missing);
+  };
+  match record {
+    Some(record) if record.owns(existing) => {
+      if record.project == project {
+        Ok(Ownership::Own(record))
+      } else {
+        Err(anyhow!(
+          "Project '{project}' and project '{}' are both named '{name}' in Incus. Set another project name on one of the Stacks.",
+          record.project
+        ))
+      }
+    }
+    _ if existing.config.contains_key(RECORD_KEY) => Err(anyhow!(
+      "The Incus project '{name}' was created by Komodo, but not from the deploy records of this Periphery (in {}). Nothing was changed.",
+      records_dir().display()
+    )),
+    _ => Err(anyhow!(
+      "The Incus project '{name}' already exists and was not created by Komodo. Nothing was changed. Set another project name on the Stack, or remove that Incus project yourself."
+    )),
+  }
+}
+
+/// Writes the record for a deploy of `project`. This comes before
+/// any command which creates the Incus project: a deploy which fails
+/// after that would leave a project the next one refuses.
+pub fn begin_deploy(
+  project: &str,
+  ownership: Ownership,
+  files: ComposeFiles,
+  incus_compose_version: Option<String>,
+) -> anyhow::Result<DeployRecord> {
+  let (id, marked) = match ownership {
+    Ownership::Own(record) => (record.id, record.marked),
+    Ownership::Missing => (Uuid::new_v4().to_string(), false),
+  };
+  let record = DeployRecord {
+    id,
+    project: project.to_string(),
+    incus_project: incus_project_name(project)?,
+    marked,
+    files,
+    incus_compose_version,
+    deployed_at: komodo_client::entities::komodo_timestamp(),
+  };
+  write(&records_dir(), &record)?;
+  Ok(record)
+}
+
+/// Marks the Incus project as the one of the record, once it exists.
+pub async fn mark(
+  client: &IncusClient,
+  record: &DeployRecord,
+) -> anyhow::Result<()> {
+  if record.marked {
+    return Ok(());
+  }
+  if client.project(&record.incus_project).await?.is_none() {
+    // The deploy stopped before it was created.
+    return Ok(());
+  }
+  client
+    .set_project_config(&record.incus_project, RECORD_KEY, &record.id)
+    .await
+    .context("Failed to mark the Incus project as Komodo's")?;
+  write(
+    &records_dir(),
+    &DeployRecord {
+      marked: true,
+      ..record.clone()
+    },
+  )
+}
+
+/// Removes the record of a project which isn't in Incus any more.
+pub fn forget(project: &str) -> anyhow::Result<()> {
+  let path =
+    record_path(&records_dir(), &incus_project_name(project)?);
+  match std::fs::remove_file(&path) {
+    Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+      Err(e).with_context(|| format!("Failed to remove {path:?}"))
+    }
+    _ => Ok(()),
+  }
+}
+
+/// Every record. One which can't be read is an error, rather than
+/// showing its Stack as not deployed.
+pub fn all() -> anyhow::Result<Vec<DeployRecord>> {
+  read_all(&records_dir())
+}
+
+fn read_all(dir: &Path) -> anyhow::Result<Vec<DeployRecord>> {
+  let entries = match std::fs::read_dir(dir) {
+    Ok(entries) => entries,
+    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+      return Ok(Vec::new());
+    }
+    Err(e) => {
+      return Err(e)
+        .with_context(|| format!("Failed to read {dir:?}"));
+    }
+  };
+  let mut records = Vec::new();
+  for entry in entries {
+    let path = entry?.path();
+    if path.extension().is_some_and(|ext| ext == "json")
+      && let Some(name) = path.file_stem().and_then(|s| s.to_str())
+      && let Some(record) = read(dir, name)?
+    {
+      records.push(record);
+    }
+  }
+  Ok(records)
+}
+
+fn records_dir() -> PathBuf {
+  periphery_config()
+    .root_directory
+    .join("incus")
+    .join("records")
+}
+
+/// `name` is from [incus_project_name], so it is safe in a path.
+fn record_path(dir: &Path, name: &str) -> PathBuf {
+  dir.join(format!("{name}.json"))
+}
+
+fn read(
+  dir: &Path,
+  name: &str,
+) -> anyhow::Result<Option<DeployRecord>> {
+  let path = record_path(dir, name);
+  let contents = match std::fs::read(&path) {
+    Ok(contents) => contents,
+    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+      return Ok(None);
+    }
+    Err(e) => {
+      return Err(e)
+        .with_context(|| format!("Failed to read {path:?}"));
+    }
+  };
+  serde_json::from_slice(&contents)
+    .map(Some)
+    .with_context(|| format!("Invalid deploy record {path:?}"))
+}
+
+fn write(dir: &Path, record: &DeployRecord) -> anyhow::Result<()> {
+  let path = record_path(dir, &record.incus_project);
+  // Atomic, and only readable by the Periphery user.
+  mogh_secret_file::write(&path, serde_json::to_vec_pretty(record)?)
+    .with_context(|| format!("Failed to write {path:?}"))
+}
+
+#[cfg(test)]
+pub mod tests {
+  use super::*;
+  use crate::test_dir::test_dir;
+
+  pub fn record(project: &str, marked: bool) -> DeployRecord {
+    DeployRecord {
+      id: format!("id-{project}"),
+      project: project.to_string(),
+      incus_project: incus_project_name(project).unwrap(),
+      marked,
+      files: ComposeFiles {
+        directory: String::from("/stacks/app"),
+        files: vec![String::from("/stacks/app/compose.yaml")],
+        env_files: vec![String::from("/stacks/app/.env")],
+      },
+      incus_compose_version: None,
+      deployed_at: 5,
+    }
+  }
+
+  fn existing(name: &str, mark: Option<&str>) -> IncusProject {
+    IncusProject {
+      name: name.to_string(),
+      config: mark
+        .map(|id| (RECORD_KEY.to_string(), id.to_string()))
+        .into_iter()
+        .collect(),
+      ..Default::default()
+    }
+  }
+
+  #[test]
+  fn project_names_are_changed_as_incus_compose_does() {
+    for (project, name) in [
+      ("app", "app"),
+      ("my_app", "my-app"),
+      ("my--app", "my-app"),
+      ("my__app", "my--app"),
+      ("app_", "app"),
+      ("app-1", "app-1"),
+    ] {
+      assert_eq!(incus_project_name(project).unwrap(), name);
+    }
+    for project in [
+      "",
+      "My-App",
+      "../app",
+      "-app",
+      "a b",
+      "default",
+      "incus-compose",
+      "incus_compose",
+      "incus-compose-cache",
+    ] {
+      incus_project_name(project).unwrap_err();
+    }
+  }
+
+  #[test]
+  fn only_projects_komodo_created_are_its_own() {
+    let check = |project: &str, record, existing: IncusProject| {
+      let name = incus_project_name(project).unwrap();
+      decide(project, &name, record, Some(&existing))
+    };
+    assert!(matches!(
+      decide("app", "app", Some(record("app", true)), None).unwrap(),
+      Ownership::Missing
+    ));
+    // Made by hand: no record, or made again after Komodo's went.
+    for record in [None, Some(record("app", true))] {
+      let e =
+        check("app", record, existing("app", None)).unwrap_err();
+      assert!(e.to_string().contains("not created by Komodo"), "{e}");
+    }
+    // The first deploy failed before the project was marked.
+    assert!(matches!(
+      check("app", Some(record("app", false)), existing("app", None))
+        .unwrap(),
+      Ownership::Own(_)
+    ));
+    assert!(matches!(
+      check(
+        "app",
+        Some(record("app", true)),
+        existing("app", Some("id-app"))
+      )
+      .unwrap(),
+      Ownership::Own(_)
+    ));
+    // Komodo's, but the records are gone or another Periphery's.
+    for record in [None, Some(record("app", false))] {
+      let e = check("app", record, existing("app", Some("other")))
+        .unwrap_err();
+      assert!(e.to_string().contains("deploy records"), "{e}");
+    }
+    // `my_app` and `my-app` are the same Incus project.
+    let e = check(
+      "my-app",
+      Some(record("my_app", true)),
+      existing("my-app", Some("id-my_app")),
+    )
+    .unwrap_err();
+    assert!(e.to_string().contains("are both named 'my-app'"), "{e}");
+  }
+
+  #[test]
+  fn records_are_private_files() {
+    let dir = test_dir("incus-records");
+    let dir = dir.join("records");
+    assert!(read_all(&dir).unwrap().is_empty());
+    assert!(read(&dir, "my-app").unwrap().is_none());
+    let record = record("my_app", true);
+    write(&dir, &record).unwrap();
+    assert_eq!(read(&dir, "my-app").unwrap().unwrap(), record);
+    assert_eq!(read_all(&dir).unwrap(), [record]);
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(dir.join("my-app.json"))
+      .unwrap()
+      .permissions()
+      .mode();
+    assert_eq!(mode & 0o777, 0o600);
+    std::fs::write(dir.join("broken.json"), "{").unwrap();
+    read_all(&dir).unwrap_err();
+  }
+}

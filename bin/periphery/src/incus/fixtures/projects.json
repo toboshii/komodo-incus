@@ -1,0 +1,51 @@
+[
+  {
+    "name": "default",
+    "description": "Default Incus project",
+    "config": {
+      "features.images": "true",
+      "features.networks": "true",
+      "features.networks.zones": "true",
+      "features.profiles": "true",
+      "features.storage.buckets": "true",
+      "features.storage.volumes": "true"
+    }
+  },
+  {
+    "name": "incus-compose",
+    "description": "incus-compose: incus-compose",
+    "config": {
+      "features.images": "true",
+      "features.profiles": "true",
+      "features.storage.buckets": "true",
+      "features.storage.volumes": "true",
+      "user.incus-compose.managed": "true"
+    }
+  },
+  {
+    "name": "incus-compose-cache",
+    "description": "incus-compose: incus-compose-cache",
+    "config": {
+      "features.images": "true",
+      "features.profiles": "true",
+      "features.storage.buckets": "true",
+      "features.storage.volumes": "true"
+    }
+  },
+  {
+    "name": "ktest",
+    "description": "incus-compose: ktest",
+    "config": {
+      "features.images": "true",
+      "features.profiles": "true",
+      "features.storage.buckets": "true",
+      "features.storage.volumes": "true",
+      "user.healthcheck.enabled": "true",
+      "user.healthcheck.project": "incus-compose",
+      "user.healthcheck.scope": "global",
+      "user.incus-compose.managed": "true",
+      "user.label.dns.scope": "global",
+      "user.label.dns.zone": "ktest.incus"
+    }
+  }
+]

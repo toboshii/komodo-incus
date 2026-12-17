@@ -117,7 +117,7 @@ export default function StackInfo({
           <Stack ff="monospace" gap="0">
             <Text fz="md">Deployed config:</Text>
             <Text fz="sm" c="dimmed">
-              Output of '<code>docker compose config</code>' when Stack was last
+              Output of '<code>compose config</code>' when Stack was last
               deployed.
             </Text>
           </Stack>

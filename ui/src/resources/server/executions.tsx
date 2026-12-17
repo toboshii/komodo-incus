@@ -5,6 +5,7 @@ import {
   useRead,
 } from "@/lib/hooks";
 import { useServer } from ".";
+import { useIsIncusServer } from "./runtime";
 import { ConfirmButton } from "mogh_ui";
 import { ICONS } from "@/lib/icons";
 import ConfirmModalWithDisable from "@/components/confirm-modal-with-disable";
@@ -17,6 +18,7 @@ export const Prune = ({
   type: "Containers" | "Networks" | "Images" | "Volumes" | "Buildx" | "System";
 }) => {
   const server = useServer(serverId);
+  const incus = useIsIncusServer(serverId);
   const { mutateAsync: prune, isPending } = useExecute(
     `Prune${type}`,
     useInvalidateActionStateAfter("GetServerActionState"),
@@ -28,7 +30,8 @@ export const Prune = ({
   ).data;
   const { canExecute } = usePermissions({ type: "Server", id: serverId });
 
-  if (!server) return;
+  // Refused by Periphery there.
+  if (!server || incus) return null;
 
   const pruningKey =
     type === "Containers"

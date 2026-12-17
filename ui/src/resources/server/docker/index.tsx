@@ -68,7 +68,9 @@ export default function ServerDockerResources({
         <Center h="20vh">
           <Stack align="center" justify="center" gap="0">
             <Text fz="h2">Server unreachable</Text>
-            <Text c="dimmed">Docker resources are not available</Text>
+            <Text c="dimmed">
+              Container resources are not available
+            </Text>
           </Stack>
         </Center>
       </Section>

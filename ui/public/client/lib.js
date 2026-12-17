@@ -1728,6 +1728,7 @@ __export(types_exports2, {
   ClusterVolumeSpecAccessModeAvailabilityEnum: () => ClusterVolumeSpecAccessModeAvailabilityEnum,
   ClusterVolumeSpecAccessModeScopeEnum: () => ClusterVolumeSpecAccessModeScopeEnum,
   ClusterVolumeSpecAccessModeSharingEnum: () => ClusterVolumeSpecAccessModeSharingEnum,
+  ContainerRuntime: () => ContainerRuntime,
   ContainerSortBy: () => ContainerSortBy,
   ContainerStateStatusEnum: () => ContainerStateStatusEnum,
   ContainerTerminalMode: () => ContainerTerminalMode,
@@ -2072,6 +2073,11 @@ var Timelength;
   Timelength2["TwoWeeks"] = "2-wk";
   Timelength2["ThirtyDays"] = "30-day";
 })(Timelength || (Timelength = {}));
+var ContainerRuntime;
+(function(ContainerRuntime2) {
+  ContainerRuntime2["Docker"] = "docker";
+  ContainerRuntime2["Incus"] = "incus";
+})(ContainerRuntime || (ContainerRuntime = {}));
 var StackFileRequires;
 (function(StackFileRequires2) {
   StackFileRequires2["Redeploy"] = "Redeploy";

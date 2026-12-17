@@ -353,11 +353,12 @@ fn handle_request(
       };
 
     let resolve_response = async {
-      let response =
-        match request.resolve(&Args { core, id: channel }).await {
-          Ok(res) => res,
-          Err(e) => (&e).encode(),
-        };
+      let response = async {
+        crate::incus::check_supported(&request)?;
+        request.resolve(&Args { core, id: channel }).await
+      }
+      .await
+      .unwrap_or_else(|e| (&e).encode());
       if let Err(e) = sender.send_response(channel, response).await {
         error!("Failed to send response over channel | {e:#}");
       }

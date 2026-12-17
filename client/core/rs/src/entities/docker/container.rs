@@ -76,6 +76,11 @@ pub struct ContainerListItem {
   /// Periphery, which doesn't tell.
   #[serde(default)]
   pub compose_project: Option<String>,
+  /// The compose service the container is of, when Periphery tells
+  /// it. It is needed where the container name doesn't (Incus changes
+  /// some names), and wins over matching by name.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub compose_service: Option<String>,
   /// The labels attached to container.
   /// It's too big to send with container list,
   /// can get it using InspectContainer

@@ -96,6 +96,9 @@ pub struct ServerListItemInfo {
   pub terminals_disabled: bool,
   /// Whether container terminals are disabled for this Server.
   pub container_terminals_disabled: bool,
+  /// The container runtime of this Server, as Periphery tells it.
+  #[serde(default)]
+  pub container_runtime: ContainerRuntime,
 }
 
 #[typeshare]
@@ -467,6 +470,30 @@ pub struct ServerHealth {
   pub disks: HashMap<PathBuf, ServerHealthState>,
 }
 
+/// The container runtime a Periphery manages.
+#[typeshare]
+#[derive(
+  Debug,
+  Clone,
+  Copy,
+  Default,
+  PartialEq,
+  Eq,
+  Hash,
+  Serialize,
+  Deserialize,
+  Display,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum ContainerRuntime {
+  /// Docker, with `docker compose`
+  #[default]
+  Docker,
+  /// Incus, with `incus-compose`
+  Incus,
+}
+
 /// Info about Periphery configuration
 #[typeshare]
 #[derive(Serialize, Deserialize, Default, Debug, Clone)]
@@ -485,9 +512,24 @@ pub struct PeripheryInformation {
   /// The rate the system stats are being polled from the system
   pub stats_polling_rate: Timelength,
   /// Whether Periphery is successfully connected to docker daemon.
+  /// With the `Incus` runtime, to the Incus daemon.
   pub docker_connected: bool,
   /// The host public ip, if it can be resolved.
   pub public_ip: Option<String>,
+  /// The container runtime Periphery manages.
+  /// An older Periphery doesn't tell: it is Docker.
+  #[serde(default)]
+  pub container_runtime: ContainerRuntime,
+  /// The version of Incus on the host, with the `Incus` runtime.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub incus_version: Option<String>,
+  /// The version of incus-compose on the host, with the `Incus`
+  /// runtime.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub incus_compose_version: Option<String>,
+  /// What is missing on the host for the container runtime to work.
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub runtime_warnings: Vec<String>,
 }
 
 /// Current pending actions on the server.

@@ -112,6 +112,8 @@ impl DockerClient {
               .cloned()
               .unwrap_or_default(),
           ),
+          // Docker keeps the names compose gives: matched by those.
+          compose_service: None,
           labels: container.labels.unwrap_or_default(),
         })
       })

@@ -10,6 +10,7 @@ import {
 } from "@/lib/hooks";
 import { UsableResource } from "@/resources";
 import { useServer } from "@/resources/server";
+import { useIsIncusServer } from "@/resources/server/runtime";
 import { ICONS } from "@/lib/icons";
 import { Section } from "mogh_ui";
 import { Center, Text } from "@mantine/core";
@@ -50,6 +51,7 @@ function ContainerInner({
   containerName: string;
 }) {
   const server = useServer(serverId);
+  const incus = useIsIncusServer(serverId);
   useSetTitle(`${server?.name} | Container | ${containerName}`);
   const { specific } = usePermissions({
     type: "Server",
@@ -134,15 +136,18 @@ function ContainerInner({
         </>
       }
       executions={
-        <>
-          {Object.entries(ContainerExecutions).map(([key, Execution]) => (
-            <Execution
-              key={key}
-              serverId={serverId}
-              container={containerName}
-            />
-          ))}
-        </>
+        // Refused on Incus: the Stack of the container has them.
+        incus ? undefined : (
+          <>
+            {Object.entries(ContainerExecutions).map(([key, Execution]) => (
+              <Execution
+                key={key}
+                serverId={serverId}
+                container={containerName}
+              />
+            ))}
+          </>
+        )
       }
     >
       <ContainerTabs

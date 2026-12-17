@@ -2012,6 +2012,8 @@ export type AlertData =
         region?: string;
         /** The error data */
         err?: _Serror;
+        /** The container runtime of the server */
+        runtime?: ContainerRuntime;
     };
 }
 /** A server has high CPU usage. */
@@ -2453,6 +2455,13 @@ export declare enum Timelength {
     /** `30-day` */
     ThirtyDays = "30-day"
 }
+/** The container runtime a Periphery manages. */
+export declare enum ContainerRuntime {
+    /** Docker, with `docker compose` */
+    Docker = "docker",
+    /** Incus, with `incus-compose` */
+    Incus = "incus"
+}
 /** Info about Periphery configuration */
 export interface PeripheryInformation {
     /** The Periphery version. */
@@ -2469,10 +2478,27 @@ export interface PeripheryInformation {
     container_terminals_disabled: boolean;
     /** The rate the system stats are being polled from the system */
     stats_polling_rate: Timelength;
-    /** Whether Periphery is successfully connected to docker daemon. */
+    /**
+     * Whether Periphery is successfully connected to docker daemon.
+     * With the `Incus` runtime, to the Incus daemon.
+     */
     docker_connected: boolean;
     /** The host public ip, if it can be resolved. */
     public_ip?: string;
+    /**
+     * The container runtime Periphery manages.
+     * An older Periphery doesn't tell: it is Docker.
+     */
+    container_runtime?: ContainerRuntime;
+    /** The version of Incus on the host, with the `Incus` runtime. */
+    incus_version?: string;
+    /**
+     * The version of incus-compose on the host, with the `Incus`
+     * runtime.
+     */
+    incus_compose_version?: string;
+    /** What is missing on the host for the container runtime to work. */
+    runtime_warnings?: string[];
 }
 export type GetPeripheryInformationResponse = PeripheryInformation;
 export type GetPermissionResponse = PermissionLevelAndSpecifics;
@@ -5467,6 +5493,12 @@ export interface ContainerListItem {
      */
     compose_project?: string;
     /**
+     * The compose service the container is of, when Periphery tells
+     * it. It is needed where the container name doesn't (Incus changes
+     * some names), and wins over matching by name.
+     */
+    compose_service?: string;
+    /**
      * The labels attached to container.
      * It's too big to send with container list,
      * can get it using InspectContainer
@@ -6001,6 +6033,8 @@ export interface ServerListItemInfo {
     terminals_disabled: boolean;
     /** Whether container terminals are disabled for this Server. */
     container_terminals_disabled: boolean;
+    /** The container runtime of this Server, as Periphery tells it. */
+    container_runtime?: ContainerRuntime;
 }
 export type ServerListItem = ResourceListItem<ServerListItemInfo>;
 export type ListServersResponse = ServerListItem[];

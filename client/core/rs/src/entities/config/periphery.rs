@@ -29,6 +29,7 @@ use crate::{
   entities::{
     Timelength,
     logger::{self, LogConfig},
+    server::ContainerRuntime,
   },
 };
 
@@ -319,6 +320,41 @@ pub struct PeripheryConfig {
   #[serde(default)]
   pub legacy_compose_cli: bool,
 
+  /// The container runtime this Periphery manages: `docker`, or
+  /// `incus` (through incus-compose). One Periphery manages one
+  /// runtime, and shows up in Komodo as one Server.
+  /// Default: `docker`
+  #[serde(default)]
+  pub container_runtime: ContainerRuntime,
+
+  /// The unix socket of the Incus daemon.
+  /// Only used with `container_runtime = "incus"`.
+  /// Default: `/var/lib/incus/unix.socket`
+  #[serde(default = "default_incus_socket")]
+  pub incus_socket: PathBuf,
+
+  /// The incus-compose binary: a name on the PATH, or a path.
+  /// Only used with `container_runtime = "incus"`.
+  /// Default: `incus-compose`
+  #[serde(default = "default_incus_compose_path")]
+  pub incus_compose_path: String,
+
+  /// The https address the incus-compose sidecars (health checks and
+  /// dns) reach the Incus api at, eg. `https://10.0.0.1:8443`.
+  /// Needed when the `core.https_address` of Incus names no host.
+  /// Only used with `container_runtime = "incus"`.
+  /// Default: empty, incus-compose finds the address.
+  #[serde(default)]
+  pub incus_sidecar_url: String,
+
+  /// The version of the published incus-compose helper images
+  /// (ic-healthd, ic-dns, ic-sleep) to use. A build of incus-compose
+  /// between releases has no helper images of its own.
+  /// Only used with `container_runtime = "incus"`.
+  /// Default: empty, incus-compose uses the images of its version.
+  #[serde(default)]
+  pub incus_helper_version: String,
+
   /// Optional. Path to a file Periphery maintains to reflect its connection status.
   ///
   /// The file is created (containing the connected Core hosts) once a Core connection
@@ -440,6 +476,14 @@ fn parse_allowed_ips<E: serde::de::Error>(
     .collect()
 }
 
+fn default_incus_socket() -> PathBuf {
+  PathBuf::from("/var/lib/incus/unix.socket")
+}
+
+fn default_incus_compose_path() -> String {
+  String::from("incus-compose")
+}
+
 impl Default for PeripheryConfig {
   fn default() -> Self {
     Self {
@@ -463,6 +507,11 @@ impl Default for PeripheryConfig {
       container_stats_polling_rate:
         default_container_stats_polling_rate(),
       legacy_compose_cli: Default::default(),
+      container_runtime: Default::default(),
+      incus_socket: default_incus_socket(),
+      incus_compose_path: default_incus_compose_path(),
+      incus_sidecar_url: Default::default(),
+      incus_helper_version: Default::default(),
       health_file: None,
       logging: Default::default(),
       pretty_startup_config: Default::default(),
@@ -520,6 +569,13 @@ impl PeripheryConfig {
       stats_polling_rate: self.stats_polling_rate,
       container_stats_polling_rate: self.container_stats_polling_rate,
       legacy_compose_cli: self.legacy_compose_cli,
+      container_runtime: self.container_runtime,
+      incus_socket: self.incus_socket.clone(),
+      incus_compose_path: self.incus_compose_path.clone(),
+      incus_sidecar_url: mogh_logger::redact_url_credentials(
+        &self.incus_sidecar_url,
+      ),
+      incus_helper_version: self.incus_helper_version.clone(),
       health_file: self.health_file.clone(),
       logging: logger::sanitized(&self.logging),
       pretty_startup_config: self.pretty_startup_config,

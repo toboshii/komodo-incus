@@ -271,6 +271,11 @@ var Timelength;
   Timelength2["TwoWeeks"] = "2-wk";
   Timelength2["ThirtyDays"] = "30-day";
 })(Timelength || (Timelength = {}));
+var ContainerRuntime;
+(function(ContainerRuntime2) {
+  ContainerRuntime2["Docker"] = "docker";
+  ContainerRuntime2["Incus"] = "incus";
+})(ContainerRuntime || (ContainerRuntime = {}));
 var StackFileRequires;
 (function(StackFileRequires2) {
   StackFileRequires2["Redeploy"] = "Redeploy";
@@ -868,6 +873,7 @@ export {
   ClusterVolumeSpecAccessModeAvailabilityEnum,
   ClusterVolumeSpecAccessModeScopeEnum,
   ClusterVolumeSpecAccessModeSharingEnum,
+  ContainerRuntime,
   ContainerSortBy,
   ContainerStateStatusEnum,
   ContainerTerminalMode,

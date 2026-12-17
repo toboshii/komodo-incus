@@ -28,6 +28,9 @@ impl Resolve<crate::api::Args> for PollStatus {
       include_docker,
     } = self;
     let docker = async {
+      if crate::incus::enabled() {
+        return Some(crate::incus::lists::incus_lists().await);
+      }
       let client = docker_client().load();
       match client.iter().next() {
         Some(client) => Some(docker_lists(client).await),
@@ -98,15 +101,21 @@ fn docker_answer(
 
 async fn periphery_information() -> PeripheryInformation {
   let config = periphery_config();
-  PeripheryInformation {
+  let incus = crate::incus::enabled();
+  let mut info = PeripheryInformation {
     version: env!("CARGO_PKG_VERSION").to_string(),
     public_key: periphery_keys().load().public.to_string(),
     terminals_disabled: config.disable_terminals,
     container_terminals_disabled: config.disable_container_terminals,
     stats_polling_rate: config.stats_polling_rate,
-    docker_connected: docker_client().load().is_some(),
+    docker_connected: !incus && docker_client().load().is_some(),
     public_ip: host_public_ip().await.cloned(),
+    ..Default::default()
+  };
+  if incus {
+    crate::incus::host::add_information(&mut info).await;
   }
+  info
 }
 
 /// The docker lists, failing when the containers can't be listed:

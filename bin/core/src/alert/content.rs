@@ -126,8 +126,9 @@ impl AlertContent {
         name,
         region,
         err,
+        runtime,
       } => {
-        let docker = text("Docker on ").bold(name);
+        let docker = text(format!("{runtime} on ")).bold(name);
         let docker = match region {
           Some(region) => docker.text(" (").text(region).text(")"),
           None => docker,

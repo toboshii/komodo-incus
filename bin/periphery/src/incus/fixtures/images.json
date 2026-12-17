@@ -1,0 +1,160 @@
+[
+  {
+    "fingerprint": "94d47b51859a180199a35a4b8e75ad37df9dc990944097a15d4e7a095a4498e9",
+    "project": "incus-compose-cache",
+    "size": 2842874,
+    "created_at": "2026-11-23T09:26:41.006614636Z",
+    "aliases": [
+      {
+        "description": "",
+        "name": "ghcr.io/lxc/incus-compose/ic-sleep:1.4.2/amd64"
+      }
+    ]
+  },
+  {
+    "fingerprint": "94d47b51859a180199a35a4b8e75ad37df9dc990944097a15d4e7a095a4498e9",
+    "project": "incus-compose",
+    "size": 2842874,
+    "created_at": "2026-11-23T09:26:41.006614636Z",
+    "aliases": [
+      {
+        "description": "",
+        "name": "ghcr.io/lxc/incus-compose/ic-sleep:1.4.2"
+      }
+    ]
+  },
+  {
+    "fingerprint": "f6af1cef7a85110b25fcf3b2d979d4401761032ba2f3bb221ae4a23a45b6af0f",
+    "project": "incus-compose-cache",
+    "size": 28791893,
+    "created_at": "2026-12-09T21:18:33.198352844Z",
+    "aliases": [
+      {
+        "description": "",
+        "name": "docker.io/library/nginx:alpine/amd64"
+      }
+    ]
+  },
+  {
+    "fingerprint": "f6af1cef7a85110b25fcf3b2d979d4401761032ba2f3bb221ae4a23a45b6af0f",
+    "project": "ktest",
+    "size": 28791893,
+    "created_at": "2026-12-09T21:18:33.198352844Z",
+    "aliases": [
+      {
+        "description": "",
+        "name": "docker.io/library/nginx:alpine"
+      }
+    ]
+  },
+  {
+    "fingerprint": "3fe28951c83ec3c3804103b544459545a7d5cc7125f67ac5b31cece8418caa65",
+    "project": "default",
+    "size": 105616076,
+    "created_at": "2026-12-13T00:00:00Z",
+    "aliases": []
+  },
+  {
+    "fingerprint": "47d4ab24380054e76cdde583b2a1b09cc83f491b20ae1c402a7bac12e55f4e5b",
+    "project": "default",
+    "size": 365606092,
+    "created_at": "2026-12-13T00:00:00Z",
+    "aliases": []
+  },
+  {
+    "fingerprint": "29bf8533e7b129206057b6b3e86dcd636a0fa3009dd79eb421b44dddec503789",
+    "project": "incus-compose-cache",
+    "size": 8330111,
+    "created_at": "2026-11-23T09:26:41.285313423Z",
+    "aliases": [
+      {
+        "description": "",
+        "name": "ghcr.io/lxc/incus-compose/ic-healthd:1.4.2/amd64"
+      }
+    ]
+  },
+  {
+    "fingerprint": "29bf8533e7b129206057b6b3e86dcd636a0fa3009dd79eb421b44dddec503789",
+    "project": "incus-compose",
+    "size": 8330111,
+    "created_at": "2026-11-23T09:26:41.285313423Z",
+    "aliases": [
+      {
+        "description": "",
+        "name": "ghcr.io/lxc/incus-compose/ic-healthd:1.4.2"
+      }
+    ]
+  },
+  {
+    "fingerprint": "3fb784bf70cd821bc16d0d7383beab400dbc219a0b6a3f81ca0f0bcff0e0f1b9",
+    "project": "incus-compose-cache",
+    "size": 6521948,
+    "created_at": "2026-08-31T12:42:10.110117617Z",
+    "aliases": [
+      {
+        "description": "",
+        "name": "ghcr.io/lxc/incus-compose/ic-healthd:latest/amd64"
+      }
+    ]
+  },
+  {
+    "fingerprint": "3fb784bf70cd821bc16d0d7383beab400dbc219a0b6a3f81ca0f0bcff0e0f1b9",
+    "project": "incus-compose",
+    "size": 6521948,
+    "created_at": "2026-08-31T12:42:10.110117617Z",
+    "aliases": [
+      {
+        "description": "",
+        "name": "ghcr.io/lxc/incus-compose/ic-healthd:latest"
+      }
+    ]
+  },
+  {
+    "fingerprint": "63c9a87367b89bef3029bbb2c037c6933d1318f519f21231a42d747adab1606d",
+    "project": "incus-compose-cache",
+    "size": 10770023,
+    "created_at": "2026-11-23T09:26:41.48377159Z",
+    "aliases": [
+      {
+        "description": "",
+        "name": "ghcr.io/lxc/incus-compose/ic-dns:1.4.2/amd64"
+      }
+    ]
+  },
+  {
+    "fingerprint": "63c9a87367b89bef3029bbb2c037c6933d1318f519f21231a42d747adab1606d",
+    "project": "incus-compose",
+    "size": 10770023,
+    "created_at": "2026-11-23T09:26:41.48377159Z",
+    "aliases": [
+      {
+        "description": "",
+        "name": "ghcr.io/lxc/incus-compose/ic-dns:1.4.2"
+      }
+    ]
+  },
+  {
+    "fingerprint": "6b7fa95503054aa71050ceb6160dfbeab70800fa32d997bfc32153a0ca367e0c",
+    "project": "incus-compose-cache",
+    "size": 2210832,
+    "created_at": "2024-09-26T21:31:42Z",
+    "aliases": [
+      {
+        "description": "",
+        "name": "docker.io/library/busybox:1.37/amd64"
+      }
+    ]
+  },
+  {
+    "fingerprint": "6b7fa95503054aa71050ceb6160dfbeab70800fa32d997bfc32153a0ca367e0c",
+    "project": "ktest",
+    "size": 2210832,
+    "created_at": "2024-09-26T21:31:42Z",
+    "aliases": [
+      {
+        "description": "",
+        "name": "docker.io/library/busybox:1.37"
+      }
+    ]
+  }
+]

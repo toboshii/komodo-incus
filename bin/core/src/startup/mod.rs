@@ -1127,6 +1127,7 @@ mod tests {
       monitored_alert_target(&alert(
         server(),
         AlertData::ServerDockerUnavailable {
+          runtime: Default::default(),
           id: String::from("server-1"),
           name: String::from("web-1"),
           region: None,

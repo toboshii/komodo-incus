@@ -93,6 +93,11 @@ fn docker_alert_step(
           name: server.name.clone(),
           region: optional_string(&server.config.region),
           err: status.err.clone(),
+          runtime: status
+            .periphery_info
+            .as_ref()
+            .map(|info| info.container_runtime)
+            .unwrap_or_default(),
         },
       })
     }
@@ -819,6 +824,7 @@ mod tests {
       level: SeverityLevel::Critical,
       target: ResourceTarget::Server(String::from("server-1")),
       data: AlertData::ServerDockerUnavailable {
+        runtime: Default::default(),
         id: String::from("server-1"),
         name: String::from("web-1"),
         region: None,
