@@ -54,12 +54,11 @@
 
 `extends`, external secrets and configs, `links`, `external_links`, `network_mode: host` and `service:*`, custom network and volume drivers, `deploy.resources.reservations`, `deploy.endpoint_mode`, `deploy.rollback_config`. Sources: `ic:docs/root/compose-compatibility/index.md:69-94`, `ic:docs/root/compose-compatibility/networks.md:29-33`. Taken from its docs, not tested.
 
-## Compose settings Komodo refuses before creating an Incus project
+## Compose settings and hosts Komodo refuses in phase 1
 
-When Komodo cannot be sure it reads `x-incus` project config or the network driver the same way as `incus-compose`, it refuses the deploy before writing a deploy record or creating an Incus project (see [Design rule 10](../design.md#rules-the-code-must-follow)):
+Before writing a deploy record or creating an Incus project, Periphery refuses the following (see [Design rule 10](../design.md#rules-the-code-must-follow); issue #13 covers support):
 
-- Any `$` (including `$$`) in top-level `x-incus` or `x-incus-compose` network driver settings.
-- YAML merge keys (`<<`), YAML tags (`!reset`, `!!str`, etc.), YAML aliases (`*`), or values other than plain strings, booleans, or decimal integers (`null`, floats, leading-zero/non-decimal integers, underscored numbers, bare dates, sequences/mappings) in those settings.
-- Disagreeing `x-incus-compose.network.driver` and `x-incus-compose.network-driver`, or unknown drivers.
-- Multi-document YAML files containing those settings, or `_pre.yaml`/`_post.yaml` files in the incus-compose config directory containing those settings.
-- When the project would get `features.networks=true` (OVN hosts only): published port NAT (`x-incus-compose.nat: true`), `--network-driver` in `extra_args`, `INCUS_COMPOSE_NETWORK_DRIVER`, `include`, `extends`, or unreadable port definitions.
+- Top-level `x-incus` project config (in any case, including via YAML aliases or merge keys `<<`) in any compose file, `*.incus.*` override, or `local_pre.yaml` / `local_post.yaml` in `INCUS_COMPOSE_CONFIG_DIR`. An empty `x-incus:` or `x-incus: {}` is allowed.
+- `x-incus-compose` network driver settings (`network.driver` or `network-driver`, in any case, including via YAML aliases or merge keys `<<`) in any of those files. An empty value (`""` or `null`) is allowed.
+- Any compose file Periphery cannot parse or resolve merge keys on (fails closed, naming only the file and key, never a value).
+- Every deploy and `pull` on an OVN host where the project would get `features.networks=true`. Bridge-only hosts are not affected.

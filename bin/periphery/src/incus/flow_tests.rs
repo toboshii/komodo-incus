@@ -993,118 +993,134 @@ async fn r03_delete_wait_404_checks_instance_list() {
 }
 
 #[tokio::test]
-async fn h1a_created_project_matches_incus_compose_config() {
-  let fake = FakeIncus::start("h1a-config");
+async fn h1a_bridge_project_creation_and_ovn_refusal() {
+  let fake = FakeIncus::start("h1a-ovn");
   let stack_with_compose = |project: &str, yaml: &str| {
     let stack = fake.stack(project);
     fake.set("app/compose.yaml", yaml);
     stack
   };
-  let stack = stack_with_compose(
-    "my_app",
-    r#"
-services: {}
-x-incus:
-  features.images: false
-  features.profiles: false
-  limits.memory: 2GiB
-  user.komodo.record: attacker
-"#,
-  );
-  ok(&deploy(&fake, stack, &[]).await);
-  let record = fake.record("my-app").unwrap();
-  let project = fake.project_json("my-app");
-  assert_eq!(project["description"], json!("incus-compose: my_app"));
+
+  // Bridge-only host: creates project with description, features.profiles
+  // and user.komodo.record (no features.networks).
+  ok(&deploy(&fake, fake.stack("bridge_app"), &[]).await);
+  let record = fake.record("bridge-app").unwrap();
   assert_eq!(
-    project["config"],
+    fake.project_json("bridge-app")["description"],
+    json!("incus-compose: bridge_app")
+  );
+  assert_eq!(
+    fake.project_config("bridge-app"),
     json!({
-      "features.images": "false",
-      "features.profiles": "false",
-      "limits.memory": "2GiB",
-      // x-incus cannot overwrite Komodo's ownership mark.
+      "features.profiles": "true",
       "user.komodo.record": record.id,
     })
   );
 
-  // Automatic compose.incus.yaml override merges on top of compose.yaml.
-  let stack = stack_with_compose(
-    "override_app",
-    "services: {}\nx-incus:\n  features.images: false\n  limits.memory: 1GiB\n",
-  );
-  fake.set(
-    "app/compose.incus.yaml",
-    "x-incus:\n  limits.memory: 4GiB\n",
-  );
-  ok(&deploy(&fake, stack, &[]).await);
+  // Pull on a bridge-only host also creates the marked project.
+  let res = pull(fake.pull(fake.stack("pull_bridge")), &args())
+    .await
+    .unwrap();
+  assert!(res.logs.iter().all(|log| log.success), "{:#?}", res.logs);
+  let pull_rec = fake.record("pull-bridge").unwrap();
   assert_eq!(
-    fake.project_config("override-app")["features.images"],
-    json!("false")
+    fake.project_json("pull-bridge")["description"],
+    json!("incus-compose: pull_bridge")
   );
   assert_eq!(
-    fake.project_config("override-app")["limits.memory"],
-    json!("4GiB")
+    fake.project_config("pull-bridge"),
+    json!({
+      "features.profiles": "true",
+      "user.komodo.record": pull_rec.id,
+    })
   );
-  fake.unset("app/compose.incus.yaml");
 
-  // OVN auto-detection on an Incus 7.5+ server sets features.networks=true.
+  // Incus 7.5+ server with only bridge networks (no br-int on non-IncusOS)
+  // is a bridge-only host and deploys normally.
   fake.set(
     "server.json",
     r#"{"api_extensions":["gpu_physical_clique"],"config":{"core.https_address":"10.0.0.1:8443"},"environment":{"server_version":"7.7"}}"#,
   );
   fake.set(
     "networks.json",
-    r#"[{"name":"ovn0","managed":true,"project":"default","type":"ovn","status":"Created","config":{}}]"#,
+    r#"[{"name":"incusbr0","managed":true,"project":"default","type":"bridge","status":"Created","config":{}}]"#,
   );
-  ok(&deploy(&fake, fake.stack("ovn_auto"), &[]).await);
-  assert_eq!(
-    fake.project_config("ovn-auto")["features.networks"],
-    json!("true")
-  );
-
-  // Explicit bridge driver leaves features.networks unset even on OVN.
-  let stack = stack_with_compose(
-    "ovn_bridge",
-    "services: {}\nx-incus-compose:\n  network:\n    driver: bridge\n",
-  );
-  ok(&deploy(&fake, stack, &[]).await);
+  fake.set("ovn-supported", "");
+  ok(&deploy(&fake, fake.stack("br_only_75"), &[]).await);
   assert!(
     fake
-      .project_config("ovn-bridge")
+      .project_config("br-only-75")
       .get("features.networks")
       .is_none()
   );
 
-  // Explicit ovn driver on a server without OVN (even with Created bridge
-  // networks and ovn-supported, without br-int on non-IncusOS) fails closed.
+  // OVN host (existing Created OVN network): refuses up, partial up, and
+  // pull before creating anything or writing a record.
+  fake.set(
+    "networks.json",
+    r#"[{"name":"ovn0","managed":true,"project":"default","type":"ovn","status":"Created","config":{}}]"#,
+  );
+  let res = deploy(&fake, fake.stack("ovn_up"), &[]).await;
+  assert!(!res.deployed);
+  failed(
+    &res.logs,
+    "Write Deploy Record",
+    "OVN networks are not supported",
+  );
+  assert!(!fake.path("projects/ovn-up").exists());
+  assert!(fake.record("ovn-up").is_none());
+
+  let res = deploy(&fake, fake.stack("ovn_partial"), &["web"]).await;
+  assert!(!res.deployed);
+  failed(
+    &res.logs,
+    "Write Deploy Record",
+    "OVN networks are not supported",
+  );
+  assert!(!fake.path("projects/ovn-partial").exists());
+  assert!(fake.record("ovn-partial").is_none());
+
+  let res = pull(fake.pull(fake.stack("ovn_pull")), &args())
+    .await
+    .unwrap();
+  failed(&res.logs, "Compose Pull", "OVN networks are not supported");
+  assert!(!fake.path("projects/ovn-pull").exists());
+  assert!(fake.record("ovn-pull").is_none());
+
+  // Even on an already-owned project, redeploy, partial deploy and pull
+  // refuse once the host reports OVN.
+  let res = deploy(&fake, fake.stack("bridge_app"), &["web"]).await;
+  assert!(!res.deployed);
+  failed(
+    &res.logs,
+    "Write Deploy Record",
+    "OVN networks are not supported",
+  );
+  let res = pull(fake.pull(fake.stack("bridge_app")), &args())
+    .await
+    .unwrap();
+  failed(&res.logs, "Compose Pull", "OVN networks are not supported");
+
+  // On IncusOS, br-int is not required so the fallback OVN probe runs
+  // and refuses the deploy.
   fake.set(
     "networks.json",
     r#"[{"name":"incusbr0","managed":true,"project":"default","type":"bridge","status":"Created","config":{}}]"#,
   );
-  fake.set("ovn-supported", "");
-  let ovn_yaml =
-    "services: {}\nx-incus-compose:\n  network-driver: ovn\n";
-  let res =
-    deploy(&fake, stack_with_compose("ovn_missing", ovn_yaml), &[])
-      .await;
-  assert!(!res.deployed);
-  failed(&res.logs, "Write Deploy Record", "does not support OVN");
-  assert!(!fake.path("projects/ovn-missing").exists());
-  assert!(fake.record("ovn-missing").is_none());
-
-  // On IncusOS, br-int is not required so the fallback OVN probe runs.
   fake.set("incus-os", "");
-  ok(
-    &deploy(&fake, stack_with_compose("ovn_incusos", ovn_yaml), &[])
-      .await,
+  let res = deploy(&fake, fake.stack("ovn_incusos"), &[]).await;
+  assert!(!res.deployed);
+  failed(
+    &res.logs,
+    "Write Deploy Record",
+    "OVN networks are not supported",
   );
-  assert_eq!(
-    fake.project_config("ovn-incusos")["features.networks"],
-    json!("true")
-  );
+  assert!(!fake.path("projects/ovn-incusos").exists());
+  assert!(fake.record("ovn-incusos").is_none());
   fake.unset("incus-os");
 
-  // Fallback OVN probe succeeds on non-IncusOS when br-int exists,
-  // even if network.ovn.integration_bridge is configured as empty string.
+  // Fallback OVN probe on non-IncusOS when br-int exists refuses deploy
+  // and cleans up the temporary ic-probe-* network.
   fake.set(
     "server.json",
     r#"{"api_extensions":["gpu_physical_clique"],"config":{"core.https_address":"10.0.0.1:8443","network.ovn.integration_bridge":""},"environment":{"server_version":"7.7"}}"#,
@@ -1113,15 +1129,15 @@ x-incus:
     "networks.json",
     r#"[{"name":"br-int","managed":false,"project":"default","type":"bridge","status":"Created","config":{}}]"#,
   );
-  ok(
-    &deploy(&fake, stack_with_compose("ovn_probe", ovn_yaml), &[])
-      .await,
+  let res = deploy(&fake, fake.stack("ovn_probe"), &[]).await;
+  assert!(!res.deployed);
+  failed(
+    &res.logs,
+    "Write Deploy Record",
+    "OVN networks are not supported",
   );
-  assert_eq!(
-    fake.project_config("ovn-probe")["features.networks"],
-    json!("true")
-  );
-  // The temporary ic-probe-* network must be deleted after probing.
+  assert!(!fake.path("projects/ovn-probe").exists());
+  assert!(fake.record("ovn-probe").is_none());
   let deleted =
     std::fs::read_to_string(fake.path("deleted-networks")).unwrap();
   assert!(
@@ -1129,20 +1145,15 @@ x-incus:
     "{deleted}"
   );
 
-  // Even when deleting the probe network fails, OVN probe still
-  // succeeds (and warns).
+  // Even when deleting the probe network fails, OVN probe still detects
+  // OVN and refuses (and warns).
   fake.set("broken-DELETE-networks", "");
-  ok(
-    &deploy(
-      &fake,
-      stack_with_compose("ovn_probe_del_err", ovn_yaml),
-      &[],
-    )
-    .await,
-  );
-  assert_eq!(
-    fake.project_config("ovn-probe-del-err")["features.networks"],
-    json!("true")
+  let res = deploy(&fake, fake.stack("ovn_probe_del_err"), &[]).await;
+  assert!(!res.deployed);
+  failed(
+    &res.logs,
+    "Write Deploy Record",
+    "OVN networks are not supported",
   );
   fake.unset("broken-DELETE-networks");
 
@@ -1155,26 +1166,24 @@ x-incus:
   fake.set("broken-GET-os", "");
   let client = super::client::IncusClient::new().unwrap();
   assert!(client.is_incus_os().await.is_err());
-  ok(
-    &deploy(&fake, stack_with_compose("ovn_os_err", ovn_yaml), &[])
-      .await,
-  );
-  assert_eq!(
-    fake.project_config("ovn-os-err")["features.networks"],
-    json!("true")
+  let res = deploy(&fake, fake.stack("ovn_os_err"), &[]).await;
+  assert!(!res.deployed);
+  failed(
+    &res.logs,
+    "Write Deploy Record",
+    "OVN networks are not supported",
   );
   fake.unset("broken-GET-os");
 
   // A failed network list must NOT mean "no OVN": probe_ovn falls
-  // through to the POST /1.0/networks probe.
+  // through to the POST /1.0/networks probe and refuses.
   fake.set("broken-GET-networks", "");
-  ok(
-    &deploy(&fake, stack_with_compose("ovn_net_err", ovn_yaml), &[])
-      .await,
-  );
-  assert_eq!(
-    fake.project_config("ovn-net-err")["features.networks"],
-    json!("true")
+  let res = deploy(&fake, fake.stack("ovn_net_err"), &[]).await;
+  assert!(!res.deployed);
+  failed(
+    &res.logs,
+    "Write Deploy Record",
+    "OVN networks are not supported",
   );
   fake.unset("broken-GET-networks");
 
@@ -1182,7 +1191,11 @@ x-incus:
   fake.set("broken-GET-server", "");
   let res = deploy(
     &fake,
-    stack_with_compose("ovn_srv_err", "services: {}\n"),
+    stack_with_compose(
+      "ovn_srv_err",
+      "services: {}
+",
+    ),
     &[],
   )
   .await;
@@ -1192,32 +1205,8 @@ x-incus:
   assert!(fake.record("ovn-srv-err").is_none());
   fake.unset("broken-GET-server");
 
-  // A later file without a driver must NOT reset an earlier file's driver.
-  fake.set(
-    "networks.json",
-    r#"[{"name":"ovn0","managed":true,"project":"default","type":"ovn","status":"Created","config":{}}]"#,
-  );
-  let stack = stack_with_compose(
-    "driver_preserved",
-    "services: {}\nx-incus-compose:\n  network:\n    driver: bridge\n",
-  );
-  fake.set("app/compose.incus.yaml", "x-incus:\n  limits.cpu: 2\n");
-  ok(&deploy(&fake, stack, &[]).await);
-  assert!(
-    fake
-      .project_config("driver-preserved")
-      .get("features.networks")
-      .is_none()
-  );
-  // Decimal integer value is preserved as string, never empty.
-  assert_eq!(
-    fake.project_config("driver-preserved")["limits.cpu"],
-    json!("2")
-  );
-  fake.unset("app/compose.incus.yaml");
-
-  // Without the Incus 7.5 extension, OVN is forced to bridge even if
-  // an OVN network exists.
+  // Without the Incus 7.5 extension, OVN is not used by incus-compose,
+  // so deploys succeed even if an OVN network exists.
   fake.set(
     "server.json",
     r#"{"api_extensions":[],"config":{"core.https_address":"10.0.0.1:8443"},"environment":{"server_version":"7.4"}}"#,
@@ -1226,35 +1215,12 @@ x-incus:
     "networks.json",
     r#"[{"name":"ovn0","managed":true,"project":"default","type":"ovn","status":"Created","config":{}}]"#,
   );
-  ok(
-    &deploy(
-      &fake,
-      stack_with_compose("ovn_old_incus", ovn_yaml),
-      &[],
-    )
-    .await,
-  );
+  ok(&deploy(&fake, fake.stack("ovn_old_incus"), &[]).await);
   assert!(
     fake
       .project_config("ovn-old-incus")
       .get("features.networks")
       .is_none()
-  );
-
-  // Pull also applies x-incus config when creating a new project.
-  let stack = stack_with_compose(
-    "pull_cfg",
-    "services: {}\nx-incus:\n  features.images: false\n",
-  );
-  let res = pull(fake.pull(stack), &args()).await.unwrap();
-  assert!(res.logs.iter().all(|log| log.success), "{:#?}", res.logs);
-  assert_eq!(
-    fake.project_json("pull-cfg")["description"],
-    json!("incus-compose: pull_cfg")
-  );
-  assert_eq!(
-    fake.project_config("pull-cfg")["features.images"],
-    json!("false")
   );
 }
 
@@ -1268,7 +1234,6 @@ async fn h1b_two_first_deploys_of_same_incus_name_do_not_lock_out_winner()
     files: vec![fake.path("app/compose.yaml").display().to_string()],
     env_files: Vec::new(),
   };
-  let opts = super::record::ProjectCreateOptions::default();
 
   // Pause the first POST /1.0/projects so the two deploys truly overlap
   // in time. Without the per-project lock, the second deploy enters
@@ -1277,12 +1242,9 @@ async fn h1b_two_first_deploys_of_same_incus_name_do_not_lock_out_winner()
   fake.set("block-POST-projects", "");
   let client1 = super::client::IncusClient::new().unwrap();
   let files1 = files.clone();
-  let opts1 = opts.clone();
   let first = tokio::spawn(async move {
-    super::record::begin_deploy(
-      &client1, "my_app", files1, None, &opts1,
-    )
-    .await
+    super::record::begin_deploy(&client1, "my_app", files1, None)
+      .await
   });
 
   // Wait until the first deploy is inside POST /1.0/projects.
@@ -1293,12 +1255,9 @@ async fn h1b_two_first_deploys_of_same_incus_name_do_not_lock_out_winner()
   // Launch the colliding deploy concurrently while the first is in flight.
   let client2 = super::client::IncusClient::new().unwrap();
   let files2 = files.clone();
-  let opts2 = opts.clone();
   let second = tokio::spawn(async move {
-    super::record::begin_deploy(
-      &client2, "my-app", files2, None, &opts2,
-    )
-    .await
+    super::record::begin_deploy(&client2, "my-app", files2, None)
+      .await
   });
 
   // Give the second deploy time to race past if the lock were missing.
@@ -1334,15 +1293,11 @@ async fn la_down_forget_takes_project_lock_during_first_deploy() {
     files: vec![fake.path("app/compose.yaml").display().to_string()],
     env_files: Vec::new(),
   };
-  let opts = super::record::ProjectCreateOptions::default();
 
   fake.set("block-POST-projects", "");
   let client1 = super::client::IncusClient::new().unwrap();
   let first = tokio::spawn(async move {
-    super::record::begin_deploy(
-      &client1, "my_app", files, None, &opts,
-    )
-    .await
+    super::record::begin_deploy(&client1, "my_app", files, None).await
   });
 
   while !fake.path("in-POST-projects").exists() {
@@ -1405,83 +1360,86 @@ async fn h1c_create_error_after_project_created_still_recovers() {
 }
 
 #[tokio::test]
-async fn p1_interpolation_in_x_incus_and_network_driver_is_refused() {
-  let fake = FakeIncus::start("p1-interp");
+async fn r4_project_settings_refused_and_ordinary_stacks_deploy() {
+  let fake = FakeIncus::start("r4-refuse");
   let stack_with_compose = |project: &str, yaml: &str| {
     let stack = fake.stack(project);
     fake.set("app/compose.yaml", yaml);
     stack
   };
 
-  // Variables elsewhere in the compose file keep working.
-  let stack = stack_with_compose(
-    "ok_vars",
-    "services:\n  web:\n    image: ${IMG:-nginx}\n    environment:\n      PASS: $$secret\n",
-  );
-  ok(&deploy(&fake, stack, &[]).await);
-
-  // `$` and `$$` in x-incus or network driver are refused before writing
-  // any record or creating a project, and never leak the value.
-  for (project, yaml, expected_key, secret_val) in [
+  // Ordinary Stacks deploy on a bridge host: variables, empty x-incus,
+  // empty network-driver, aliases outside driver settings, non-ASCII (L1),
+  // JSON compose (L2b), MAC addresses & dates & !important (L2c),
+  // multi-doc without x-incus, NAT ports / include / extends.
+  for (project, yaml) in [
     (
-      "p1_var",
-      "services: {}\nx-incus:\n  user.owner: ${SECRET_OWNER}\n",
-      "x-incus.user.owner",
-      "SECRET_OWNER",
+      "ok_vars",
+      "services:
+  web:
+    image: ${IMG:-nginx}
+    environment:
+      PASS: $$secret
+",
     ),
     (
-      "p1_lit",
-      "services: {}\nx-incus:\n  user.token: $$secret_tok\n",
-      "x-incus.user.token",
-      "secret_tok",
+      "ok_empty_xincus",
+      "services: {}
+x-incus:
+",
     ),
     (
-      "p1_drv",
-      "services: {}\nx-incus-compose:\n  network:\n    driver: ${SECRET_DRV:-bridge}\n",
-      "x-incus-compose.network.driver",
-      "SECRET_DRV",
+      "ok_empty_xincus_map",
+      "services: {}
+x-incus: {}
+",
     ),
     (
-      "p1_flat_drv",
-      "services: {}\nx-incus-compose:\n  network-driver: $$secret_drv\n",
-      "x-incus-compose.network-driver",
-      "secret_drv",
+      "ok_empty_drv",
+      "services: {}\nx-incus-compose:\n  network-driver: \"\"\n",
     ),
-  ] {
-    let stack = stack_with_compose(project, yaml);
-    let res = deploy(&fake, stack.clone(), &[]).await;
-    assert!(!res.deployed, "{project}");
-    failed(&res.logs, "Parse Compose Services", expected_key);
-    assert!(
-      !res.logs.last().unwrap().stderr.contains(secret_val),
-      "error leaked value: {:?}",
-      res.logs.last()
-    );
-    let incus_name =
-      super::record::incus_project_name(project).unwrap();
-    assert!(!fake.path(&format!("projects/{incus_name}")).exists());
-    assert!(fake.record(&incus_name).is_none());
-
-    // `pull` must also refuse invalid x-incus before creating anything.
-    let res = pull(fake.pull(stack), &args()).await.unwrap();
-    failed(&res.logs, "Compose Pull", expected_key);
-    assert!(!fake.path(&format!("projects/{incus_name}")).exists());
-    assert!(fake.record(&incus_name).is_none());
-  }
-}
-
-#[tokio::test]
-async fn p2_ovn_host_refuses_nat_ports_driver_overrides_include_extends()
- {
-  let fake = FakeIncus::start("p2-ovn");
-  let stack_with_compose = |project: &str, yaml: &str| {
-    let stack = fake.stack(project);
-    fake.set("app/compose.yaml", yaml);
-    stack
-  };
-
-  let nat_yaml = r#"
+    (
+      "ok_alias_other",
+      "x-h: &h
+  user.a: ok
+services: {}
+x-incus-compose:
+  network: {}
+  healthd:
+    x-incus: *h
+",
+    ),
+    (
+      "ok_cafe",
+      "{name: café, services: {web: {image: nginx}}}
+",
+    ),
+    ("ok_json", r#"{"services": {"web": {"image": "nginx"}}}"#),
+    (
+      "ok_mac_date",
+      "services:
+  web:
+    image: nginx
+    mac_address: 00:16:3e:11:22:33
+    environment:
+      RELEASE: 2026-01-01 release
+      NOTE: warning, !important
+",
+    ),
+    (
+      "ok_multi",
+      "services:
+  web:
+    image: nginx
+---
 services:
+  db:
+    image: postgres
+",
+    ),
+    (
+      "ok_nat_bridge",
+      "services:
   web:
     image: nginx
     ports:
@@ -1489,266 +1447,157 @@ services:
         published: 8080
         x-incus-compose:
           nat: true
-"#;
-  let include_yaml = "include:\n  - other.yaml\nservices: {}\n";
-  let extends_yaml = "services:\n  web:\n    extends:\n      file: base.yaml\n      service: web\n";
-  let unreadable_nat_yaml = r#"
-services:
-  web:
-    ports:
-      - target: 80
-        x-incus-compose:
-          nat: "${NAT_SECRET}"
-"#;
-
-  // Bridge-only host is NOT affected by any of these.
-  ok(
-    &deploy(&fake, stack_with_compose("br_nat", nat_yaml), &[]).await,
-  );
-  ok(
-    &deploy(&fake, stack_with_compose("br_inc", include_yaml), &[])
-      .await,
-  );
-  ok(
-    &deploy(&fake, stack_with_compose("br_ext", extends_yaml), &[])
-      .await,
-  );
-  let mut br_flag = stack_with_compose("br_flag", "services: {}\n");
-  br_flag.config.extra_args =
-    vec![String::from("--network-driver bridge")];
-  ok(&deploy(&fake, br_flag, &[]).await);
-
-  // Switch to an OVN host where projects would get features.networks=true.
-  fake.set(
-    "server.json",
-    r#"{"api_extensions":["gpu_physical_clique"],"config":{"core.https_address":"10.0.0.1:8443"},"environment":{"server_version":"7.7"}}"#,
-  );
-  fake.set(
-    "networks.json",
-    r#"[{"name":"ovn0","managed":true,"project":"default","type":"ovn","status":"Created","config":{}}]"#,
-  );
-
-  // Plain short-syntax port and explicit nat: false are allowed on OVN.
-  let ok_ports_yaml = r#"
-services:
-  web:
-    ports:
-      - "8080:80"
-      - target: 443
-        published: 8443
-        x-incus-compose:
-          nat: false
-"#;
-  ok(
-    &deploy(
-      &fake,
-      stack_with_compose("ovn_ok_ports", ok_ports_yaml),
-      &[],
-    )
-    .await,
-  );
-  assert_eq!(
-    fake.project_config("ovn-ok-ports")["features.networks"],
-    json!("true")
-  );
-
-  // Refused on OVN before creating a project or writing a record.
-  for (project, yaml, expected_substr) in [
-    ("ovn_nat", nat_yaml, "nat"),
-    ("ovn_inc", include_yaml, "include"),
-    ("ovn_ext", extends_yaml, "extends"),
-    ("ovn_unreadable", unreadable_nat_yaml, "nat"),
+",
+    ),
   ] {
-    let res =
-      deploy(&fake, stack_with_compose(project, yaml), &[]).await;
-    assert!(!res.deployed, "{project}");
-    failed(&res.logs, "Write Deploy Record", expected_substr);
-    assert!(
-      !res.logs.last().unwrap().stderr.contains("NAT_SECRET"),
-      "leaked value"
-    );
-    let incus_name =
-      super::record::incus_project_name(project).unwrap();
-    assert!(!fake.path(&format!("projects/{incus_name}")).exists());
-    assert!(fake.record(&incus_name).is_none());
+    ok(&deploy(&fake, stack_with_compose(project, yaml), &[]).await);
   }
 
-  // --network-driver in extra_args is refused on OVN host.
-  for flag in ["--network-driver bridge", "--network-driver=bridge"] {
-    let mut stack = stack_with_compose("ovn_flag", "services: {}\n");
-    stack.config.extra_args = vec![String::from(flag)];
-    let res = deploy(&fake, stack, &[]).await;
-    assert!(!res.deployed, "{flag}");
-    failed(&res.logs, "Write Deploy Record", "--network-driver");
-    assert!(!fake.path("projects/ovn-flag").exists());
-    assert!(fake.record("ovn-flag").is_none());
-  }
-
-  // Setting driver: bridge in compose file avoids features.networks=true,
-  // so NAT ports work even on an OVN host.
-  let nat_bridge_yaml = format!(
-    "{nat_yaml}x-incus-compose:\n  network:\n    driver: bridge\n"
-  );
-  ok(
-    &deploy(
-      &fake,
-      stack_with_compose("ovn_nat_bridge", &nat_bridge_yaml),
-      &[],
-    )
-    .await,
-  );
-  assert!(
-    fake
-      .project_config("ovn-nat-bridge")
-      .get("features.networks")
-      .is_none()
-  );
-}
-
-#[tokio::test]
-async fn p3_ambiguous_yaml_in_x_incus_and_network_driver_is_refused()
-{
-  let fake = FakeIncus::start("p3-yaml");
-  let stack_with_compose = |project: &str, yaml: &str| {
-    let stack = fake.stack(project);
-    fake.set("app/compose.yaml", yaml);
-    stack
-  };
-
-  // Multi-document YAML with NO x-incus / network driver deploys fine.
-  let multi_ok = "services:\n  web:\n    image: nginx\n---\nservices:\n  db:\n    image: postgres\n";
-  ok(
-    &deploy(&fake, stack_with_compose("multi_ok", multi_ok), &[])
-      .await,
-  );
-
-  // Quoted strings that look like octals/dates/underscores are allowed.
-  let quoted_ok = "services: {}\nx-incus:\n  user.mode: \"0755\"\n  user.num: \"1_000\"\n  user.date: \"2026-01-01\"\n  limits.cpu: 0\n";
-  ok(
-    &deploy(&fake, stack_with_compose("quoted_ok", quoted_ok), &[])
-      .await,
-  );
-  assert_eq!(
-    fake.project_config("quoted-ok")["user.mode"],
-    json!("0755")
-  );
-  assert_eq!(
-    fake.project_config("quoted-ok")["user.num"],
-    json!("1_000")
-  );
-  assert_eq!(
-    fake.project_config("quoted-ok")["user.date"],
-    json!("2026-01-01")
-  );
-  assert_eq!(
-    fake.project_config("quoted-ok")["limits.cpu"],
-    json!("0")
-  );
-
-  // All unsupported P3 constructs are refused before creating a project
-  // or writing a record, and never print the secret value.
-  for (project, yaml, expected_substr, forbidden_val) in [
+  // Every refusal is checked on up, partial deploy, and pull, before
+  // writing a record or creating a project, and never leaks values.
+  for (project, yaml, expected_key, secret_val) in [
     (
-      "p3_multi",
-      "services: {}\n---\nx-incus:\n  limits.memory: 1GiB\n",
-      "multiple YAML documents",
-      "1GiB",
+      "r4_xincus",
+      "services: {}
+x-incus:
+  limits.memory: secret_mem
+",
+      "x-incus",
+      "secret_mem",
     ),
     (
-      "p3_merge",
-      "x-defaults: &d\n  user.a: secret_merge\nservices: {}\nx-incus:\n  <<: *d\n",
-      "merge",
-      "secret_merge",
-    ),
-    (
-      "p3_reset",
-      "services: {}\nx-incus: !reset {}\n",
-      "YAML tags",
-      "!reset",
-    ),
-    (
-      "p3_std_tag",
-      "services: {}\nx-incus:\n  user.a: !!str secret_tag\n",
-      "YAML tags",
-      "secret_tag",
-    ),
-    (
-      "p3_octal",
-      "services: {}\nx-incus:\n  user.mode: 0755\n",
-      "leading-zero",
+      "r4_xincus_m1",
+      "services: {}
+x-incus:
+  user.a: &v 0755
+",
+      "x-incus",
       "0755",
     ),
     (
-      "p3_under",
-      "services: {}\nx-incus:\n  user.count: 1_000\n",
-      "underscored",
-      "1_000",
+      "r4_xincus_case",
+      "services: {}
+X-Incus:
+  user.a: secret_case
+",
+      "X-Incus",
+      "secret_case",
     ),
     (
-      "p3_float",
-      "services: {}\nx-incus:\n  user.sci: 1e6\n",
-      "decimal integers",
-      "1e6",
+      "r4_xincus_cafe",
+      "{name: café, x-incus: {user.a: secret_cafe}, services: {}}
+",
+      "x-incus",
+      "secret_cafe",
     ),
     (
-      "p3_null",
-      "services: {}\nx-incus:\n  user.empty: null\n",
-      "null",
-      "user.empty: null",
+      "r4_xincus_json",
+      r#"{"services": {}, "x-incus": {"user.a": "secret_json"}}"#,
+      "x-incus",
+      "secret_json",
     ),
     (
-      "p3_date",
-      "services: {}\nx-incus:\n  user.date: 2026-01-01\n",
-      "bare date",
-      "2026-01-01",
+      "r4_root_merge",
+      "x-base: &b
+  x-incus:
+    user.a: secret_merged
+<<: *b
+services: {}
+",
+      "x-incus",
+      "secret_merged",
     ),
     (
-      "p3_nonscalar",
-      "services: {}\nx-incus:\n  user.nested:\n    a: secret_nested\n",
-      "non-scalar",
-      "secret_nested",
-    ),
-    (
-      "p3_unknown_drv",
-      "services: {}\nx-incus-compose:\n  network:\n    driver: secret_drv\n",
-      "invalid network driver",
+      "r4_drv_nested",
+      "services: {}
+x-incus-compose:
+  Network:
+    Driver: secret_drv
+",
+      "x-incus-compose.Network.Driver",
       "secret_drv",
     ),
     (
-      "p3_disagree",
-      "services: {}\nx-incus-compose:\n  network:\n    driver: ovn\n  network-driver: bridge\n",
-      "disagree",
-      "secret",
+      "r4_drv_flat",
+      "services: {}
+X-Incus-Compose:
+  Network-Driver: secret_flat
+",
+      "X-Incus-Compose.Network-Driver",
+      "secret_flat",
+    ),
+    (
+      "r4_drv_merge",
+      "x-base: &b
+  x-incus-compose:
+    network:
+      driver: secret_mdrv
+<<: *b
+services: {}
+",
+      "x-incus-compose.network.driver",
+      "secret_mdrv",
     ),
   ] {
-    let res =
-      deploy(&fake, stack_with_compose(project, yaml), &[]).await;
+    let stack = stack_with_compose(project, yaml);
+    let incus_name =
+      super::record::incus_project_name(project).unwrap();
+
+    // Full up
+    let res = deploy(&fake, stack.clone(), &[]).await;
     assert!(!res.deployed, "{project}");
-    failed(&res.logs, "Parse Compose Services", expected_substr);
+    failed(&res.logs, "Parse Compose Services", expected_key);
     assert!(
-      !res.logs.last().unwrap().stderr.contains(forbidden_val),
+      !res.logs.last().unwrap().stderr.contains(secret_val),
       "{project} leaked value: {:?}",
       res.logs.last()
     );
-    let incus_name =
-      super::record::incus_project_name(project).unwrap();
+    assert!(!fake.path(&format!("projects/{incus_name}")).exists());
+    assert!(fake.record(&incus_name).is_none());
+
+    // Partial deploy
+    let res = deploy(&fake, stack.clone(), &["web"]).await;
+    assert!(!res.deployed, "{project} partial");
+    failed(&res.logs, "Parse Compose Services", expected_key);
+    assert!(!fake.path(&format!("projects/{incus_name}")).exists());
+    assert!(fake.record(&incus_name).is_none());
+
+    // Pull
+    let res = pull(fake.pull(stack), &args()).await.unwrap();
+    failed(&res.logs, "Compose Pull", expected_key);
+    assert!(
+      !res.logs.last().unwrap().stderr.contains(secret_val),
+      "{project} pull leaked value: {:?}",
+      res.logs.last()
+    );
     assert!(!fake.path(&format!("projects/{incus_name}")).exists());
     assert!(fake.record(&incus_name).is_none());
   }
 
-  // Disagreeing drivers across two files (compose.yaml + compose.incus.yaml).
+  // Automatic compose.incus.yaml override setting x-incus is also refused
+  // on up, partial deploy, and pull (including on an already-owned project).
   let stack = stack_with_compose(
-    "p3_disagree_files",
-    "services: {}\nx-incus-compose:\n  network:\n    driver: ovn\n",
+    "r4_override",
+    "services: {}
+",
   );
+  ok(&deploy(&fake, stack.clone(), &[]).await);
   fake.set(
     "app/compose.incus.yaml",
-    "x-incus-compose:\n  network-driver: bridge\n",
+    "x-incus:
+  limits.memory: secret_override
+",
   );
-  let res = deploy(&fake, stack, &[]).await;
+  let res = deploy(&fake, stack.clone(), &["web"]).await;
   assert!(!res.deployed);
-  failed(&res.logs, "Parse Compose Services", "disagree");
-  assert!(!fake.path("projects/p3-disagree-files").exists());
-  assert!(fake.record("p3-disagree-files").is_none());
+  failed(&res.logs, "Parse Compose Services", "compose.incus.yaml");
+  assert!(
+    !res.logs.last().unwrap().stderr.contains("secret_override")
+  );
+  let res = pull(fake.pull(stack), &args()).await.unwrap();
+  failed(&res.logs, "Compose Pull", "compose.incus.yaml");
+  assert!(
+    !res.logs.last().unwrap().stderr.contains("secret_override")
+  );
   fake.unset("app/compose.incus.yaml");
 }

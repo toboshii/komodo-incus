@@ -50,13 +50,11 @@ Each rule prevents a fault found in the source.
 7. **Touch only projects with a deploy record.** Never prune, stop or open a terminal in anything else, stacks started by hand with incus-compose included. The `user.incus-compose.managed` mark is not enough: those stacks and the `incus-compose` system project carry it too.
 8. **Be the only log reader.** Reading a log removes it from Incus. See [Logs](#logs).
 9. **Always name the remote.** incus-compose uses the default remote of the user it runs as, which can be another host. Set `INCUS_REMOTE=local` and `INCUS_SOCKET`.
-10. **Refuse what is not supported.** Deployments, Swarm, builds and Docker prune requests return a clear error, or do nothing for the daily image prune, which is on by default (`bin/core/src/helpers/prune.rs:60-93`). Before writing a deploy record or creating an Incus project, Periphery also refuses compose settings it cannot be sure it reads the same way as incus-compose (never printing setting values in errors):
-    - `$` (including `$$`) in top-level `x-incus` keys/values or `x-incus-compose` network driver settings (variables elsewhere in the compose file still work).
-    - YAML merge keys (`<<`), YAML tags (`!reset`, `!!str`, etc.), YAML aliases (`*`), or values other than plain strings, booleans, or decimal integers (e.g. `null`, floats/scientific notation, leading-zero/non-decimal integers like `0755`/`0x10`, underscored numbers like `1_000`, bare ISO dates, or mappings/sequences) inside `x-incus` or `x-incus-compose` network driver settings.
-    - `x-incus-compose.network.driver` and `x-incus-compose.network-driver` when they disagree (within one file or across files), or an unknown network driver.
-    - Multi-document YAML files (`---`) when any document sets `x-incus` or `x-incus-compose` network driver settings (multi-document files without those settings deploy normally).
-    - `_pre.yaml` / `_post.yaml` (and `local_pre.yaml` / `local_post.yaml`) files in the incus-compose config directory when they set `x-incus` or `x-incus-compose` network driver settings.
-    - On hosts where the new Incus project would get `features.networks=true` (OVN hosts): published ports asking for NAT (`x-incus-compose.nat: true`), `--network-driver` in `extra_args`, `INCUS_COMPOSE_NETWORK_DRIVER` in the environment, top-level `include`, service `extends`, or any port/service structure Komodo cannot inspect for NAT. Bridge-only hosts are not affected.
+10. **Refuse what is not supported.** Deployments, Swarm, builds and Docker prune requests return a clear error, or do nothing for the daily image prune, which is on by default (`bin/core/src/helpers/prune.rs:60-93`). Before writing a deploy record or creating an Incus project, Periphery also refuses (never printing setting values in errors; issue #13 covers support):
+    - Top-level `x-incus` project config (in any case of the key, including through YAML aliases or merge keys `<<`), unless empty (`x-incus:` or `x-incus: {}`), in any compose file, automatic `*.incus.*` override, or `local_pre.yaml` / `local_post.yaml` in `INCUS_COMPOSE_CONFIG_DIR` (`XDG_CONFIG_HOME/incus-compose`, `~/.config/incus-compose`).
+    - `x-incus-compose` network driver settings (`network.driver` or `network-driver`, in any case of the keys, including through YAML aliases or merge keys `<<`), unless empty, in any of those files.
+    - Any compose file Periphery cannot parse or resolve merge keys on (fails closed).
+    - Every deploy (`up`, partial deploy) and `pull` on an OVN host where incus-compose would create the Incus project with `features.networks=true`. Bridge-only hosts are not affected.
 
 ## Deploy record
 

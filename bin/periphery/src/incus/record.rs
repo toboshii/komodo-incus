@@ -67,21 +67,6 @@ pub struct DeployRecord {
   pub deployed_at: i64,
 }
 
-/// Compose-file options incus-compose applies when creating a new
-/// Incus project (`EnsureProject` / `createProject`).
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct ProjectCreateOptions {
-  /// Top-level `x-incus` project config from the merged compose YAML.
-  pub x_incus: HashMap<String, String>,
-  /// Network driver from `x-incus-compose` (`auto`, `bridge`, or `ovn`).
-  pub network_driver: Option<String>,
-  /// Reason to refuse project creation if the project would get
-  /// `features.networks=true` (NAT published port, `include`/`extends`,
-  /// unreadable port, `--network-driver` in `extra_args`, or
-  /// `INCUS_COMPOSE_NETWORK_DRIVER`).
-  pub refuse_if_features_networks: Option<String>,
-}
-
 impl DeployRecord {
   /// Whether `project` is the Incus project of this record.
   /// An unmarked Incus project is never owned by Komodo.
@@ -191,59 +176,17 @@ fn project_lock(path: &Path) -> Arc<tokio::sync::Mutex<()>> {
     .clone()
 }
 
-/// Builds the Incus project config that incus-compose would pass to
-/// `CreateProject`, plus Komodo's ownership mark.
-async fn build_project_config(
-  client: &IncusClient,
-  record_id: &str,
-  options: &ProjectCreateOptions,
-) -> anyhow::Result<HashMap<String, String>> {
-  let mut config = HashMap::from([(
-    String::from("features.profiles"),
-    String::from("true"),
-  )]);
-  for (key, value) in &options.x_incus {
-    config.insert(key.clone(), value.clone());
+/// Refuses hosts where incus-compose would create the project with
+/// `features.networks=true` (OVN hosts). Bridge-only hosts are not
+/// affected.
+async fn refuse_ovn_host(client: &IncusClient) -> anyhow::Result<()> {
+  let server = client.server().await?;
+  if server.has_incus_75() && client.probe_ovn(&server).await {
+    return Err(anyhow!(
+      "OVN networks are not supported yet on an Incus Server (this host would create the project with features.networks=true). See issue #13."
+    ));
   }
-  if !config.contains_key("features.networks") {
-    let driver = options
-      .network_driver
-      .as_deref()
-      .filter(|d| !d.is_empty())
-      .unwrap_or("auto");
-    match driver {
-      "bridge" => {}
-      "ovn" | "auto" => {
-        let server = client.server().await?;
-        if server.has_incus_75() {
-          if client.probe_ovn(&server).await {
-            config.insert(
-              String::from("features.networks"),
-              String::from("true"),
-            );
-          } else if driver == "ovn" {
-            return Err(anyhow!(
-              "Incus server does not support OVN networks"
-            ));
-          }
-        }
-      }
-      _ => {
-        return Err(anyhow!(
-          "Invalid x-incus-compose network driver: expected auto, bridge or ovn"
-        ));
-      }
-    }
-  }
-  if config.get("features.networks").map(String::as_str)
-    == Some("true")
-    && let Some(reason) = &options.refuse_if_features_networks
-  {
-    return Err(anyhow!("{reason}"));
-  }
-  // Last, so x-incus cannot drop or overwrite Komodo's ownership mark.
-  config.insert(RECORD_KEY.to_string(), record_id.to_string());
-  Ok(config)
+  Ok(())
 }
 
 /// Writes the record for a deploy of `project`, and creates the
@@ -256,7 +199,6 @@ pub async fn begin_deploy(
   project: &str,
   files: ComposeFiles,
   incus_compose_version: Option<String>,
-  create_options: &ProjectCreateOptions,
 ) -> anyhow::Result<DeployRecord> {
   let incus_project = incus_project_name(project)?;
   let dir = records_dir();
@@ -275,15 +217,19 @@ pub async fn begin_deploy(
     existing_project.as_ref(),
   )?;
 
+  // Refuse OVN hosts before writing a record or creating a project.
+  refuse_ovn_host(client).await?;
+
   let (id, is_new) = match ownership {
     Ownership::Own(record) => (record.id, false),
     Ownership::Missing => (Uuid::new_v4().to_string(), true),
   };
-  let create_config = if is_new {
-    Some(build_project_config(client, &id, create_options).await?)
-  } else {
-    None
-  };
+  let create_config = is_new.then(|| {
+    HashMap::from([
+      (String::from("features.profiles"), String::from("true")),
+      (RECORD_KEY.to_string(), id.clone()),
+    ])
+  });
   let record = DeployRecord {
     id,
     project: project.to_string(),
@@ -557,24 +503,5 @@ pub mod tests {
     let path = fake.path("root/incus/records/app.json");
     std::fs::create_dir_all(&path).unwrap();
     forget(&client, "app").await.unwrap_err();
-  }
-
-  #[tokio::test]
-  async fn build_project_config_rejects_unknown_driver() {
-    let _fake = FakeIncus::start("unknown-drv");
-    let client = IncusClient::new().unwrap();
-    let opts = ProjectCreateOptions {
-      network_driver: Some(String::from("secret_bogus")),
-      ..Default::default()
-    };
-    let e = build_project_config(&client, "id-1", &opts)
-      .await
-      .unwrap_err();
-    let msg = e.to_string();
-    assert!(
-      msg.contains("Invalid x-incus-compose network driver"),
-      "{msg}"
-    );
-    assert!(!msg.contains("secret_bogus"), "{msg}");
   }
 }

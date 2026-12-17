@@ -24,6 +24,8 @@ mod client;
 mod fake;
 #[cfg(test)]
 mod flow_tests;
+#[cfg(test)]
+mod live_proof;
 mod record;
 
 /// Periphery's config, or the one a test set ([fake::FakeIncus]).
