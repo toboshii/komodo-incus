@@ -15,7 +15,10 @@ use super::{
   fake::FakeIncus,
   lists::incus_lists,
 };
-use crate::api::{Args, PeripheryRequest};
+use crate::api::{
+  Args, PeripheryRequest,
+  poll::{information, runtime_lists},
+};
 
 fn args() -> Args {
   Args {
@@ -678,14 +681,15 @@ async fn requests_go_to_incus() {
   let log = PruneImages {}.resolve(&args).await.unwrap();
   assert!(log.stdout.contains("Nothing was done"), "{log:#?}");
 
-  let poll = || PollStatus {
-    include_stats: false,
-    include_docker: true,
-  };
-  let res = poll().resolve(&args).await.unwrap();
-  assert_eq!(res.docker.unwrap().containers.len(), 2);
-  assert!(res.docker_error.is_none());
-  let info = res.periphery_info;
+  // Not the whole poll: it makes Periphery's key, and asks the
+  // internet for the public IP.
+  let lists = runtime_lists().await.unwrap().unwrap();
+  assert_eq!(lists.containers.len(), 2);
+  let info =
+    information(String::from("key"), Some(String::from("ip"))).await;
+  assert_eq!(info.version, env!("CARGO_PKG_VERSION"));
+  assert_eq!(info.public_key, "key");
+  assert_eq!(info.public_ip.as_deref(), Some("ip"));
   assert_eq!(
     info.container_runtime,
     komodo_client::entities::server::ContainerRuntime::Incus
@@ -701,11 +705,14 @@ async fn requests_go_to_incus() {
   );
 
   fake.set("broken-GET-instances", "");
-  let res = poll().resolve(&args).await.unwrap();
-  assert!(res.docker.is_none());
-  assert!(res.docker_error.unwrap().contains("it broke"));
+  let e = runtime_lists().await.unwrap().unwrap_err();
+  assert!(format!("{e:#}").contains("it broke"));
 
-  super::check_supported(&PeripheryRequest::PollStatus(poll()))
+  let poll = PollStatus {
+    include_stats: false,
+    include_docker: true,
+  };
+  super::check_supported(&PeripheryRequest::PollStatus(poll))
     .unwrap();
   let refused = PeripheryRequest::PruneSystem(
     periphery_client::api::PruneSystem {},
