@@ -44,6 +44,10 @@ pub async fn add_information(info: &mut PeripheryInformation) {
   static LAST: Mutex<LastCheck> = Mutex::const_new(None);
   let check =
     recent_check(&mut *LAST.lock().await, Instant::now()).await;
+  apply_check(info, check);
+}
+
+fn apply_check(info: &mut PeripheryInformation, check: HostCheck) {
   info.container_runtime = ContainerRuntime::Incus;
   // Not supported yet: the UI then doesn't offer them.
   info.container_terminals_disabled = true;
@@ -409,6 +413,14 @@ mod tests {
       assert!(check.incus_compose_version.is_some());
       assert_eq!(check.warnings.len(), 1);
       assert!(check.warnings[0].contains("it broke"));
+      let mut info = PeripheryInformation {
+        docker_connected: true,
+        ..Default::default()
+      };
+      apply_check(&mut info, check);
+      assert!(!info.docker_connected);
+      assert_eq!(info.runtime_warnings.len(), 1);
+      assert!(info.runtime_warnings[0].contains("it broke"));
       fake.unset(broken);
     }
   }

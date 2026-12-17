@@ -1,7 +1,10 @@
 //! The instances, projects and images of Komodo's Incus projects, as
 //! the Docker lists Core reads the Stack states from.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::{
+  collections::{BTreeMap, HashMap, HashSet},
+  sync::{LazyLock, Mutex},
+};
 
 use komodo_client::entities::{
   docker::{
@@ -16,7 +19,10 @@ use komodo_client::entities::{
 };
 
 use super::{
-  client::{IncusClient, IncusImage, IncusInstance, IncusProject},
+  client::{
+    IncusClient, IncusImage, IncusInstance, IncusNetwork,
+    IncusProject,
+  },
   record::{self, DeployRecord},
 };
 
@@ -107,9 +113,14 @@ fn convert(
 /// Instances which are no container of a service: the incus-compose
 /// sidecars, and one-off and temporary instances.
 pub fn is_helper(instance: &IncusInstance) -> bool {
-  is_true(instance, "user.healthcheck.daemon")
+  is_sidecar(instance)
     || is_true(instance, "user.incus-compose.oneoff")
     || is_temporary(instance)
+}
+
+/// The incus-compose sidecars (healthd, dns).
+pub fn is_sidecar(instance: &IncusInstance) -> bool {
+  is_true(instance, "user.healthcheck.daemon")
     || instance
       .config
       .get("user.dns.scope")
@@ -122,8 +133,37 @@ pub fn is_temporary(instance: &IncusInstance) -> bool {
   is_true(instance, "user.incus-compose.temp")
 }
 
+/// Whether `network` is a managed network created by incus-compose
+/// for this project.
+pub fn is_project_network(
+  network: &IncusNetwork,
+  project: &str,
+  incus_project: &str,
+) -> bool {
+  if !network.managed
+    || !is_true_config(&network.config, "user.incus-compose.managed")
+  {
+    return false;
+  }
+  if let Some(label) = network
+    .config
+    .get("user.label.incus-compose.project")
+    .or_else(|| network.config.get("user.incus-compose.project"))
+  {
+    return label == project || label == incus_project;
+  }
+  network.project.is_empty() || network.project == incus_project
+}
+
 fn is_true(instance: &IncusInstance, key: &str) -> bool {
-  instance.config.get(key).is_some_and(|value| {
+  is_true_config(&instance.config, key)
+}
+
+fn is_true_config(
+  config: &HashMap<String, String>,
+  key: &str,
+) -> bool {
+  config.get(key).is_some_and(|value| {
     matches!(
       value.to_lowercase().as_str(),
       "true" | "1" | "yes" | "on"
@@ -156,7 +196,11 @@ fn convert_instance(
     } else {
       HealthStatusEnum::None
     },
-    ports: convert_ports(&instance.expanded_devices),
+    ports: convert_ports(
+      &record.project,
+      &instance.name,
+      &instance.expanded_devices,
+    ),
     compose_project: Some(record.project.clone()),
     compose_service: service.map(str::to_string),
     labels: config
@@ -225,17 +269,42 @@ fn convert_health(
   match config.get(HEALTH_STATUS).map(String::as_str) {
     Some("healthy") => HealthStatusEnum::Healthy,
     Some("unhealthy") => HealthStatusEnum::Unhealthy,
-    // Not known yet, or not a status known here: there is a check,
-    // so not None. "stopped" is from before the start, this is only
-    // asked for running containers.
-    _ => HealthStatusEnum::Starting,
+    // Not checked yet ("stopped" is from before start; this is only
+    // called for running containers).
+    Some("starting") | Some("stopped") | None => {
+      HealthStatusEnum::Starting
+    }
+    // Unknown value (including "unknown" or future ic-healthd values).
+    _ => HealthStatusEnum::Empty,
   }
 }
 
 /// Published ports are proxy devices:
 /// `listen = tcp:0.0.0.0:8080`, `connect = tcp:127.0.0.1:80`.
 fn convert_ports(
+  project: &str,
+  instance: &str,
   devices: &HashMap<String, HashMap<String, String>>,
+) -> Vec<Port> {
+  static WARNED: LazyLock<Mutex<HashSet<String>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+  convert_ports_with(devices, |device_name, listen, connect| {
+    let key = format!(
+      "{project}/{instance}/{device_name}:{listen}->{connect}"
+    );
+    let first =
+      WARNED.lock().unwrap_or_else(|e| e.into_inner()).insert(key);
+    if first {
+      warn!(
+        "Incus published port could not be parsed | project: {project} | instance: {instance} | device: {device_name} | listen: {listen:?} | connect: {connect:?}"
+      );
+    }
+  })
+}
+
+fn convert_ports_with(
+  devices: &HashMap<String, HashMap<String, String>>,
+  mut on_invalid: impl FnMut(&str, &str, &str),
 ) -> Vec<Port> {
   let endpoint = |device: &HashMap<String, String>, key: &str| {
     let (typ, address) = device.get(key)?.split_once(':')?;
@@ -244,13 +313,41 @@ fn convert_ports(
     Some((typ.to_string(), ip, port.parse::<u16>().ok()?))
   };
   let mut ports = devices
-    .values()
-    .filter(|device| {
+    .iter()
+    .filter(|(_, device)| {
       device.get("type").is_some_and(|typ| typ == "proxy")
     })
-    .filter_map(|device| {
-      let (typ, ip, public_port) = endpoint(device, "listen")?;
-      let (_, _, private_port) = endpoint(device, "connect")?;
+    .filter_map(|(device_name, device)| {
+      let Some((typ, ip, public_port)) = endpoint(device, "listen")
+      else {
+        on_invalid(
+          device_name,
+          device
+            .get("listen")
+            .map(String::as_str)
+            .unwrap_or_default(),
+          device
+            .get("connect")
+            .map(String::as_str)
+            .unwrap_or_default(),
+        );
+        return None;
+      };
+      let Some((_, _, private_port)) = endpoint(device, "connect")
+      else {
+        on_invalid(
+          device_name,
+          device
+            .get("listen")
+            .map(String::as_str)
+            .unwrap_or_default(),
+          device
+            .get("connect")
+            .map(String::as_str)
+            .unwrap_or_default(),
+        );
+        return None;
+      };
       Some(Port {
         ip: Some(ip),
         private_port,
@@ -310,8 +407,7 @@ fn convert_images<'a>(
       ImageListItem {
         id: image.fingerprint.clone(),
         name: image.fingerprint.clone(),
-        created: parse_timestamp(&image.created_at)
-          .unwrap_or_default(),
+        created: parse_timestamp(&image.created_at),
         size: image.size,
         in_use: used.contains(image.fingerprint.as_str()),
         ..Default::default()
@@ -337,15 +433,51 @@ fn convert_images<'a>(
 
 /// Unix seconds of the UTC time Incus writes:
 /// `2026-12-17T07:38:11.540474754Z`.
+/// Missing, invalid, or Go zero-time (`0001-01-01...`) values return None.
 fn parse_timestamp(timestamp: &str) -> Option<i64> {
   let (date, time) = timestamp.strip_suffix('Z')?.split_once('T')?;
   let mut date = date.split('-').map(|n| n.parse::<i64>().ok());
   let (year, month, day) =
     (date.next()??, date.next()??, date.next()??);
-  let time = time.split('.').next()?;
+  if date.next().is_some() || year <= 1 || !(1..=12).contains(&month)
+  {
+    return None;
+  }
+  let max_day = match month {
+    1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+    4 | 6 | 9 | 11 => 30,
+    2 => {
+      if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 {
+        29
+      } else {
+        28
+      }
+    }
+    _ => return None,
+  };
+  if !(1..=max_day).contains(&day) {
+    return None;
+  }
+  let time = match time.split_once('.') {
+    Some((whole, frac))
+      if !frac.is_empty()
+        && frac.bytes().all(|b| b.is_ascii_digit()) =>
+    {
+      whole
+    }
+    Some(_) => return None,
+    None => time,
+  };
   let mut time = time.split(':').map(|n| n.parse::<i64>().ok());
   let (hour, minute, second) =
     (time.next()??, time.next()??, time.next()??);
+  if time.next().is_some()
+    || !(0..=23).contains(&hour)
+    || !(0..=59).contains(&minute)
+    || !(0..=59).contains(&second)
+  {
+    return None;
+  }
   // Days since 1970-01-01, counting years from March so the leap day
   // comes last.
   let (y, m) = if month > 2 {
@@ -382,10 +514,23 @@ mod tests {
     )
   }
 
+  fn mark_ktest(projects: &mut [IncusProject]) {
+    let ktest =
+      projects.iter_mut().find(|p| p.name == "ktest").unwrap();
+    ktest.config.insert(
+      String::from("user.komodo.record"),
+      String::from("id-ktest"),
+    );
+  }
+
   #[test]
   fn only_projects_with_a_record_are_listed() {
     let (instances, projects, images) = fixture();
-    for records in [vec![], vec![record("other", true)]] {
+    for records in [
+      vec![],
+      vec![record("other", true)],
+      vec![record("ktest", false)],
+    ] {
       let lists = convert(&records, &projects, &instances, &images);
       assert!(lists.containers.is_empty());
       assert!(lists.projects.is_empty());
@@ -403,8 +548,9 @@ mod tests {
 
   #[test]
   fn instances_read_as_compose_containers() {
-    let (mut instances, projects, images) = fixture();
-    let records = [record("ktest", false)];
+    let (mut instances, mut projects, images) = fixture();
+    mark_ktest(&mut projects);
+    let records = [record("ktest", true)];
     let lists = convert(&records, &projects, &instances, &images);
     let containers = lists
       .containers
@@ -479,7 +625,8 @@ mod tests {
 
   #[test]
   fn the_details_of_a_container_are_read() {
-    let (mut instances, projects, images) = fixture();
+    let (mut instances, mut projects, images) = fixture();
+    mark_ktest(&mut projects);
     let web =
       instances.iter_mut().find(|i| i.name == "web-1").unwrap();
     web.expanded_devices.insert(
@@ -490,7 +637,7 @@ mod tests {
         (String::from("connect"), String::from("tcp:127.0.0.1:80")),
       ]),
     );
-    let records = [record("ktest", false)];
+    let records = [record("ktest", true)];
     let lists = convert(&records, &projects, &instances, &images);
     let web = lists
       .containers
@@ -512,8 +659,12 @@ mod tests {
   fn helpers_are_no_containers() {
     for (key, value, helper) in [
       ("user.healthcheck.daemon", "true", true),
+      ("user.healthcheck.daemon", "TRUE", true),
       ("user.incus-compose.oneoff", "true", true),
+      ("user.incus-compose.oneoff", "1", true),
       ("user.incus-compose.temp", "true", true),
+      ("user.incus-compose.temp", "yes", true),
+      ("user.incus-compose.temp", "on", true),
       ("user.incus-compose.temp", "false", false),
       ("user.dns.scope", "global", true),
       ("user.dns.scope", "", false),
@@ -573,9 +724,27 @@ mod tests {
       .collect::<Vec<_>>();
     // Without a tag it is named by its id.
     assert_eq!(read, [("aa", "nginx:1", 2), ("bb", "bb", 0)]);
-    for image in images {
-      assert_eq!((image.created, image.size), (5, 7));
+    for image in &images {
+      assert_eq!((image.created, image.size), (Some(5), 7));
       assert!(!image.in_use);
+    }
+    // Docker JSON shape: Some(5) serializes as the same number 5.
+    let json = serde_json::to_value(&images[0]).unwrap();
+    assert_eq!(json["created"], 5);
+
+    // Missing, invalid or year-1 dates are unknown (None), never 0.
+    for bad in ["", "garbage", "0001-01-01T00:00:00Z"] {
+      let img =
+        serde_json::from_value::<IncusImage>(serde_json::json!({
+          "fingerprint": "cc",
+          "project": "app",
+          "size": 1,
+          "created_at": bad,
+          "aliases": [],
+        }))
+        .unwrap();
+      let converted = convert_images(std::iter::once(&img), &[]);
+      assert_eq!(converted[0].created, None, "{bad}");
     }
   }
 
@@ -584,6 +753,7 @@ mod tests {
     for (service, instance, name) in [
       (Some("web"), "web-1", "my_app-web-1"),
       (Some("my_web"), "my-web-12", "my_app-my_web-12"),
+      (Some("a.b"), "a-b-1", "my_app-a.b-1"),
       // container_name
       (Some("db"), "postgres", "postgres"),
       (Some("db"), "db-main", "db-main"),
@@ -611,16 +781,28 @@ mod tests {
     );
     assert_eq!(health(true, None), HealthStatusEnum::Starting);
     assert_eq!(
+      health(true, Some("starting")),
+      HealthStatusEnum::Starting
+    );
+    assert_eq!(
       health(true, Some("stopped")),
       HealthStatusEnum::Starting
     );
     assert_eq!(
       health(true, Some("unknown")),
-      HealthStatusEnum::Starting
+      HealthStatusEnum::Empty
+    );
+    assert_eq!(
+      health(true, Some("future-status")),
+      HealthStatusEnum::Empty
     );
     assert_eq!(
       health(true, Some("unhealthy")),
       HealthStatusEnum::Unhealthy
+    );
+    assert_eq!(
+      health(true, Some("healthy")),
+      HealthStatusEnum::Healthy
     );
   }
 
@@ -633,17 +815,38 @@ mod tests {
         (String::from("connect"), connect.to_string()),
       ])
     };
-    let ports = convert_ports(&HashMap::from([
-      (
-        String::from("a"),
-        proxy("tcp:0.0.0.0:8080", "tcp:127.0.0.1:80"),
-      ),
-      (String::from("b"), proxy("udp:[::]:53", "udp:127.0.0.1:53")),
-      (
-        String::from("eth0"),
-        HashMap::from([(String::from("type"), String::from("nic"))]),
-      ),
-    ]));
+    let mut invalid = Vec::new();
+    let ports = convert_ports_with(
+      &HashMap::from([
+        (
+          String::from("a"),
+          proxy("tcp:0.0.0.0:8080", "tcp:127.0.0.1:80"),
+        ),
+        (String::from("b"), proxy("udp:[::]:53", "udp:127.0.0.1:53")),
+        (
+          String::from("bad_listen"),
+          proxy("tcp:0.0.0.0:notaport", "tcp:127.0.0.1:80"),
+        ),
+        (
+          String::from("bad_connect"),
+          proxy("tcp:0.0.0.0:8081", "unix:/tmp/sock"),
+        ),
+        (
+          String::from("eth0"),
+          HashMap::from([(
+            String::from("type"),
+            String::from("nic"),
+          )]),
+        ),
+      ]),
+      |name, listen, connect| {
+        invalid.push((
+          name.to_string(),
+          listen.to_string(),
+          connect.to_string(),
+        ));
+      },
+    );
     let port = |ip: &str, private_port, public_port, typ| Port {
       ip: Some(ip.to_string()),
       private_port,
@@ -657,6 +860,22 @@ mod tests {
         port("0.0.0.0", 80, 8080, PortTypeEnum::TCP),
       ]
     );
+    invalid.sort();
+    assert_eq!(
+      invalid,
+      [
+        (
+          String::from("bad_connect"),
+          String::from("tcp:0.0.0.0:8081"),
+          String::from("unix:/tmp/sock"),
+        ),
+        (
+          String::from("bad_listen"),
+          String::from("tcp:0.0.0.0:notaport"),
+          String::from("tcp:127.0.0.1:80"),
+        ),
+      ]
+    );
   }
 
   #[test]
@@ -667,8 +886,72 @@ mod tests {
       ("2026-12-17T07:38:11.540474754Z", Some(1797493091)),
       ("", None),
       ("2026-12-17", None),
+      ("garbage", None),
+      ("0001-01-01T00:00:00Z", None),
+      ("2026-99-99T99:99:99Z", None),
+      ("2026-02-29T00:00:00Z", None),
+      ("2026-01-01T24:00:00Z", None),
+      ("2026-01-01T00:00:00.abcZ", None),
     ] {
       assert_eq!(parse_timestamp(timestamp), seconds, "{timestamp}");
     }
+  }
+
+  #[test]
+  fn project_networks_are_identified() {
+    let net = |managed, project: &str, config: &[(&str, &str)]| {
+      IncusNetwork {
+        name: String::from("n"),
+        managed,
+        project: project.to_string(),
+        config: config
+          .iter()
+          .map(|(k, v)| (k.to_string(), v.to_string()))
+          .collect(),
+      }
+    };
+    assert!(!is_project_network(
+      &net(
+        false,
+        "default",
+        &[("user.incus-compose.managed", "true")]
+      ),
+      "my_app",
+      "my-app",
+    ));
+    assert!(!is_project_network(
+      &net(true, "default", &[]),
+      "my_app",
+      "my-app",
+    ));
+    assert!(!is_project_network(
+      &net(
+        true,
+        "default",
+        &[
+          ("user.incus-compose.managed", "true"),
+          ("user.label.incus-compose.project", "other"),
+        ],
+      ),
+      "my_app",
+      "my-app",
+    ));
+    assert!(is_project_network(
+      &net(
+        true,
+        "default",
+        &[
+          ("user.incus-compose.managed", "true"),
+          ("user.label.incus-compose.project", "my_app"),
+        ],
+      ),
+      "my_app",
+      "my-app",
+    ));
+    assert!(is_project_network(
+      &net(true, "my-app", &[("user.incus-compose.managed", "true")]),
+      "my_app",
+      "my-app",
+    ));
   }
 }

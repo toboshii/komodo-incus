@@ -1,5 +1,7 @@
 import { useDockerSelectionState, useRead } from "@/lib/hooks";
 import { dockerSelectKey } from "@/lib/docker-selection";
+import { allowContainerBatchActions } from "@/lib/server-runtime";
+import { useIsIncusServer } from "@/resources/server/runtime";
 import { filterBySplit } from "mogh_ui";
 import { Prune } from "@/resources/server/executions";
 import DockerBatchExecutions from "./batch-executions";
@@ -36,10 +38,12 @@ export default function ContainersSection({
   titleOther,
   ...sectionProps
 }: ContainersSectionProps) {
+  const incus = useIsIncusServer(serverId);
+  const canSelect = allowContainerBatchActions(selectable, incus);
   // The Server's rows only (lib/docker-selection.ts), when selectable.
   const selectionState = useDockerSelectionState(
     "Container",
-    selectable
+    canSelect
       ? containers.map(({ name }) => dockerSelectKey(serverId, name))
       : undefined,
   );
@@ -61,13 +65,13 @@ export default function ContainersSection({
     >
       {show && (
         <>
-          {(selectable ||
+          {(canSelect ||
             (pruneButton && !allRunning) ||
             _search ||
             setShow) && (
             <Group justify="space-between">
               <Group>
-                {selectable && <DockerBatchExecutions type="Container" />}
+                {canSelect && <DockerBatchExecutions type="Container" />}
                 {pruneButton && !allRunning && (
                   <Prune serverId={serverId} type="Containers" />
                 )}
@@ -85,7 +89,7 @@ export default function ContainersSection({
             tableKey="server-containers"
             data={filtered}
             selectOptions={
-              selectable
+              canSelect
                 ? {
                     selectKey: ({ name }) => dockerSelectKey(serverId, name),
                     state: selectionState,

@@ -278,6 +278,20 @@ fn answer(
       ok(serde_json::from_slice(&server).unwrap())
     }
     ("GET", ["1.0", "projects"]) => {
+      if !query.contains("recursion=1") {
+        let urls = std::fs::read_dir(dir.join("projects"))
+          .unwrap()
+          .map(|entry| {
+            let name = entry
+              .unwrap()
+              .file_name()
+              .to_string_lossy()
+              .into_owned();
+            json!(format!("/1.0/projects/{name}"))
+          })
+          .collect();
+        return ok(Value::Array(urls));
+      }
       let projects = std::fs::read_dir(dir.join("projects"))
         .unwrap()
         .map(|entry| {
@@ -286,6 +300,25 @@ fn answer(
         })
         .collect();
       ok(Value::Array(projects))
+    }
+    ("POST", ["1.0", "projects"]) => {
+      if dir.join("notfound-POST-projects").exists() {
+        return error(StatusCode::NOT_FOUND, "Not found");
+      }
+      let mut project =
+        serde_json::from_slice::<Value>(body).unwrap();
+      let name = project["name"].as_str().unwrap().to_string();
+      let path = dir.join("projects").join(&name);
+      if path.exists() {
+        return error(StatusCode::CONFLICT, "Project already exists");
+      }
+      if project.get("description").is_none() {
+        project["description"] = json!("");
+      }
+      std::fs::write(&path, project.to_string()).unwrap();
+      std::fs::create_dir_all(dir.join("instances").join(&name))
+        .unwrap();
+      ok(json!({}))
     }
     ("GET", ["1.0", "projects", name]) => {
       match std::fs::read(dir.join("projects").join(name)) {
@@ -305,6 +338,9 @@ fn answer(
       ok(json!({}))
     }
     ("GET", ["1.0", "instances"]) => {
+      if !query.contains("recursion=2") {
+        return error(StatusCode::BAD_REQUEST, "need recursion=2");
+      }
       let project = query.split('&').find_map(|pair| {
         pair.strip_prefix("project=").map(str::to_string)
       });
@@ -313,7 +349,28 @@ fn answer(
       }
       ok(Value::Array(read_instances(dir, project.as_deref())))
     }
+    ("GET", ["1.0", "networks"]) => {
+      if !query.contains("recursion=1")
+        || !query.split('&').any(|pair| pair.starts_with("project="))
+      {
+        return error(
+          StatusCode::BAD_REQUEST,
+          "need recursion=1 and project",
+        );
+      }
+      let networks = std::fs::read(dir.join("networks.json"))
+        .map(|networks| serde_json::from_slice(&networks).unwrap());
+      ok(networks.unwrap_or_else(|_| json!([])))
+    }
     ("GET", ["1.0", "images"]) => {
+      if !query.contains("recursion=1")
+        || !query.contains("all-projects=true")
+      {
+        return error(
+          StatusCode::BAD_REQUEST,
+          "need recursion=1 and all-projects=true",
+        );
+      }
       let images = std::fs::read(dir.join("images.json"))
         .map(|images| serde_json::from_slice(&images).unwrap());
       ok(images.unwrap_or_else(|_| json!([])))
@@ -323,21 +380,59 @@ fn answer(
       let path = dir.join("instances").join(project).join(name);
       // Incus answers at once, and tells the result in the operation.
       let protected = dir.join(format!("protected-{name}")).exists();
+      let slow = dir.join(format!("slow-{name}")).exists();
+      let slow_gone = dir.join(format!("slow-gone-{name}")).exists();
       if !path.exists() {
         return error(StatusCode::NOT_FOUND, "Instance not found");
       }
-      if !protected {
+      if !protected && !slow {
         std::fs::remove_file(path).unwrap();
       }
-      let id = if protected { "failed" } else { "done" };
-      ok(json!({ "id": id, "err": "" }))
+      let id = if protected {
+        "failed"
+      } else if slow || slow_gone {
+        "slow"
+      } else {
+        "done"
+      };
+      ok(
+        json!({ "id": id, "status": "Running", "status_code": 103, "err": "" }),
+      )
     }
     ("GET", ["1.0", "operations", id, "wait"]) => {
-      let err = match *id {
-        "failed" => "Instance has delete protection enabled",
-        _ => "",
-      };
-      ok(json!({ "id": id, "err": err }))
+      let timeout = query
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("timeout="))
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(0);
+      if timeout == 0 {
+        return ok(json!({
+          "id": id,
+          "status": "Running",
+          "status_code": 103,
+          "err": "",
+        }));
+      }
+      match *id {
+        "failed" => ok(json!({
+          "id": id,
+          "status": "Failure",
+          "status_code": 400,
+          "err": "Instance has delete protection enabled",
+        })),
+        "slow" => ok(json!({
+          "id": id,
+          "status": "Running",
+          "status_code": 103,
+          "err": "",
+        })),
+        _ => ok(json!({
+          "id": id,
+          "status": "Success",
+          "status_code": 200,
+          "err": "",
+        })),
+      }
     }
     _ => error(StatusCode::NOT_FOUND, "not found"),
   }

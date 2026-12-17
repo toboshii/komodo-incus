@@ -68,14 +68,10 @@ pub struct DeployRecord {
 
 impl DeployRecord {
   /// Whether `project` is the Incus project of this record.
+  /// An unmarked Incus project is never owned by Komodo.
   pub fn owns(&self, project: &IncusProject) -> bool {
-    if project.name != self.incus_project {
-      return false;
-    }
-    match project.config.get(RECORD_KEY) {
-      Some(id) => *id == self.id,
-      None => !self.marked,
-    }
+    project.name == self.incus_project
+      && project.config.get(RECORD_KEY) == Some(&self.id)
   }
 }
 
@@ -147,7 +143,8 @@ fn decide(
         Ok(Ownership::Own(record))
       } else {
         Err(anyhow!(
-          "Project '{project}' and project '{}' are both named '{name}' in Incus. Set another project name on one of the Stacks.",
+          "The Incus project '{name}' is already held by compose project '{}'. If two Stacks share this name, set another project name on one of them. If you renamed '{}' to '{project}', destroy it and delete the old Incus project '{name}' yourself (incus project delete {name}) first.",
+          record.project,
           record.project
         ))
       }
@@ -162,55 +159,42 @@ fn decide(
   }
 }
 
-/// Writes the record for a deploy of `project`. This comes before
-/// any command which creates the Incus project: a deploy which fails
-/// after that would leave a project the next one refuses.
-pub fn begin_deploy(
+/// Writes the record for a deploy of `project`, and creates the
+/// marked Incus project if it does not exist yet. This comes before
+/// any command which uses the Incus project: even if that command is
+/// cancelled or Periphery restarts, the project is already marked as
+/// Komodo's, and an unmarked project is never owned.
+pub async fn begin_deploy(
+  client: &IncusClient,
   project: &str,
   ownership: Ownership,
   files: ComposeFiles,
   incus_compose_version: Option<String>,
 ) -> anyhow::Result<DeployRecord> {
-  let (id, marked) = match ownership {
-    Ownership::Own(record) => (record.id, record.marked),
-    Ownership::Missing => (Uuid::new_v4().to_string(), false),
+  let incus_project = incus_project_name(project)?;
+  let (id, is_new) = match ownership {
+    Ownership::Own(record) => (record.id, false),
+    Ownership::Missing => (Uuid::new_v4().to_string(), true),
   };
   let record = DeployRecord {
     id,
     project: project.to_string(),
-    incus_project: incus_project_name(project)?,
-    marked,
+    incus_project,
+    marked: true,
     files,
     incus_compose_version,
     deployed_at: komodo_client::entities::komodo_timestamp(),
   };
   write(&records_dir(), &record)?;
+  if is_new
+    && let Err(e) = client
+      .create_project(&record.incus_project, RECORD_KEY, &record.id)
+      .await
+  {
+    let _ = forget(project);
+    return Err(e).context("Failed to create the Incus project");
+  }
   Ok(record)
-}
-
-/// Marks the Incus project as the one of the record, once it exists.
-pub async fn mark(
-  client: &IncusClient,
-  record: &DeployRecord,
-) -> anyhow::Result<()> {
-  if record.marked {
-    return Ok(());
-  }
-  if client.project(&record.incus_project).await?.is_none() {
-    // The deploy stopped before it was created.
-    return Ok(());
-  }
-  client
-    .set_project_config(&record.incus_project, RECORD_KEY, &record.id)
-    .await
-    .context("Failed to mark the Incus project as Komodo's")?;
-  write(
-    &records_dir(),
-    &DeployRecord {
-      marked: true,
-      ..record.clone()
-    },
-  )
 }
 
 /// Removes the record of a project which isn't in Incus any more.
@@ -360,18 +344,14 @@ pub mod tests {
       decide("app", "app", Some(record("app", true)), None).unwrap(),
       Ownership::Missing
     ));
-    // Made by hand: no record, or made again after Komodo's went.
-    for record in [None, Some(record("app", true))] {
+    // Made by hand: no record, or unmarked even with an unmarked record.
+    for record in
+      [None, Some(record("app", true)), Some(record("app", false))]
+    {
       let e =
         check("app", record, existing("app", None)).unwrap_err();
       assert!(e.to_string().contains("not created by Komodo"), "{e}");
     }
-    // The first deploy failed before the project was marked.
-    assert!(matches!(
-      check("app", Some(record("app", false)), existing("app", None))
-        .unwrap(),
-      Ownership::Own(_)
-    ));
     assert!(matches!(
       check(
         "app",
@@ -394,7 +374,31 @@ pub mod tests {
       existing("my-app", Some("id-my_app")),
     )
     .unwrap_err();
-    assert!(e.to_string().contains("are both named 'my-app'"), "{e}");
+    assert!(
+      e.to_string()
+        .contains("is already held by compose project 'my_app'"),
+      "{e}"
+    );
+    assert!(
+      e.to_string().contains("incus project delete my-app"),
+      "{e}"
+    );
+  }
+
+  #[test]
+  fn missing_checks_both_compose_and_env_files() {
+    let dir = test_dir("incus-missing-files");
+    let compose = dir.join("compose.yaml");
+    let env = dir.join(".env");
+    std::fs::write(&compose, "services: {}\n").unwrap();
+    let files = ComposeFiles {
+      directory: dir.display().to_string(),
+      files: vec![compose.display().to_string()],
+      env_files: vec![env.display().to_string()],
+    };
+    assert_eq!(files.missing(), [env.display().to_string()]);
+    std::fs::write(&env, "A=1\n").unwrap();
+    assert!(files.missing().is_empty());
   }
 
   #[test]

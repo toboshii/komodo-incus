@@ -1,16 +1,14 @@
+import { isIncusRuntime } from "@/lib/server-runtime";
 import { useRead } from "@/lib/hooks";
 import { useServer } from ".";
 import { useIsServerAvailable } from "./hooks";
 import { Badge, Group, HoverCard, List, Stack, Text } from "@mantine/core";
 import { ICONS } from "@/lib/icons";
-import { Types } from "komodo_client";
 import { hexColorByIntention } from "mogh_ui";
 
 /** Whether the Stacks of the Server run on Incus rather than Docker. */
 export function useIsIncusServer(id: string | undefined) {
-  return (
-    useServer(id)?.info.container_runtime === Types.ContainerRuntime.Incus
-  );
+  return isIncusRuntime(useServer(id)?.info.container_runtime);
 }
 
 /** The container runtime of a Server, shown when it isn't Docker. */

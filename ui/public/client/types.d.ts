@@ -5696,8 +5696,11 @@ export interface ImageListItem {
     tags?: string[];
     /** The unchanged `RepoDigests`. */
     digests?: string[];
-    /** Date and time at which the image was created as a Unix timestamp (number of seconds sinds EPOCH). */
-    created: I64;
+    /**
+     * Date and time at which the image was created as a Unix timestamp (number of seconds since EPOCH).
+     * None when the runtime does not report a valid creation time.
+     */
+    created?: I64;
     /** Total size of the image including all layers it is composed of. */
     size: I64;
     /** Whether the image is in use by any container */

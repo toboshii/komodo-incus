@@ -1,7 +1,6 @@
 import { Types } from "komodo_client";
-import { UsableResource } from "@/resources";
-import { isContainerUnhealthy } from "@/lib/color";
-import { fmtTimeOfDay } from "@/lib/timezone";
+import type { UsableResource } from "@/resources";
+import { fmtTimeOfDay } from "./timezone.ts";
 
 export const fmtVersion = (version: Types.Version | undefined) => {
   if (!version) return "...";
@@ -25,7 +24,10 @@ export function fmtContainerState(
   state: Types.ContainerStateStatusEnum | undefined,
   health?: Types.HealthStatusEnum,
 ): string | undefined {
-  if (isContainerUnhealthy(state, health)) {
+  if (
+    state === Types.ContainerStateStatusEnum.Running &&
+    health === Types.HealthStatusEnum.Unhealthy
+  ) {
     return `${state} (unhealthy)`;
   }
   // Told, but not a state known here: not shown as blank.

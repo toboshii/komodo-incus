@@ -51,30 +51,43 @@ impl IncusClient {
       .await
   }
 
-  /// Sets one config key of a project, leaving the others.
-  pub async fn set_project_config(
+  /// Creates a project with one config key set (the deploy record
+  /// mark). Fails if the project already exists or Incus returns 404.
+  pub async fn create_project(
     &self,
     name: &str,
     key: &str,
     value: &str,
   ) -> anyhow::Result<()> {
-    let project = self
-      .project(name)
-      .await?
-      .with_context(|| format!("No Incus project {name}"))?;
-    let mut config = project.config;
-    config.insert(key.to_string(), value.to_string());
     self
       .request::<serde_json::Value>(
-        Method::PATCH,
-        &format!("/1.0/projects/{}", urlencoding::encode(name)),
+        Method::POST,
+        "/1.0/projects",
         Some(serde_json::json!({
-          "description": project.description,
-          "config": config,
+          "name": name,
+          "config": {
+            key: value,
+          },
         })),
       )
-      .await?;
+      .await?
+      .with_context(|| {
+        format!("Incus has no /1.0/projects ({name})")
+      })?;
     Ok(())
+  }
+
+  /// The networks visible in one project.
+  pub async fn networks(
+    &self,
+    project: &str,
+  ) -> anyhow::Result<Vec<IncusNetwork>> {
+    self
+      .get(&format!(
+        "/1.0/networks?recursion=1&project={}",
+        urlencoding::encode(project)
+      ))
+      .await
   }
 
   /// The instances of every project, with their state.
@@ -109,6 +122,10 @@ impl IncusClient {
     struct Operation {
       id: String,
       #[serde(default)]
+      status: String,
+      #[serde(default)]
+      status_code: u32,
+      #[serde(default)]
       err: String,
     }
     let Some(operation) = self
@@ -140,7 +157,28 @@ impl IncusClient {
       Some(done) if !done.err.is_empty() => {
         Err(anyhow!("Incus: {}", done.err))
       }
-      _ => Ok(()),
+      // 200 is Incus's Success status code.
+      Some(done) if done.status_code == 200 => Ok(()),
+      other => {
+        let still_there = self
+          .instances(project)
+          .await?
+          .iter()
+          .any(|instance| instance.name == name);
+        if !still_there {
+          return Ok(());
+        }
+        match other {
+          Some(done) => Err(anyhow!(
+            "Incus delete did not finish (status: {}, code: {})",
+            done.status,
+            done.status_code
+          )),
+          None => Err(anyhow!(
+            "Incus delete operation ended, but instance is still present"
+          )),
+        }
+      }
     }
   }
 
@@ -237,8 +275,6 @@ pub struct IncusEnvironment {
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct IncusProject {
   pub name: String,
-  #[serde(default)]
-  pub description: String,
   #[serde(default, deserialize_with = "null_default")]
   pub config: HashMap<String, String>,
 }
@@ -273,6 +309,17 @@ pub struct IncusImage {
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct IncusImageAlias {
   pub name: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct IncusNetwork {
+  pub name: String,
+  #[serde(default)]
+  pub managed: bool,
+  #[serde(default)]
+  pub project: String,
+  #[serde(default, deserialize_with = "null_default")]
+  pub config: HashMap<String, String>,
 }
 
 #[cfg(test)]

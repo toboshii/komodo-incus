@@ -43,7 +43,7 @@ impl DockerClient {
           name,
           tags: image.repo_tags,
           digests: image.repo_digests,
-          created: image.created,
+          created: Some(image.created),
           size: image.size,
           in_use,
         }

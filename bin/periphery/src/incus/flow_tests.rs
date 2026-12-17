@@ -83,10 +83,10 @@ async fn a_deploy_makes_the_project_komodos() {
   assert!(record.marked);
   assert_eq!(record.project, "my_app");
   assert_eq!(record.incus_compose_version.unwrap(), "1.5.0");
-  // The other keys of the project are kept.
+  // The project is created with the deploy record mark.
   assert_eq!(
     fake.project_config("my-app"),
-    json!({ "user.keep": "me", "user.komodo.record": record.id })
+    json!({ "user.komodo.record": record.id })
   );
 
   let images = res
@@ -228,7 +228,7 @@ async fn a_deploy_stops_at_the_step_which_fails() {
     let res = deploy(&fake, stack.clone(), &[]).await;
     assert!(!res.deployed);
     failed(&res.logs, "Compose Up", "");
-    assert_eq!(fake.calls(), ran[..3]);
+    assert_eq!(fake.calls(), ["app: config"]);
   }
 }
 
@@ -290,14 +290,17 @@ async fn a_record_which_cant_be_written_stops_the_deploy() {
 }
 
 #[tokio::test]
-async fn a_project_which_cant_be_marked_is_told() {
+async fn a_project_which_cant_be_created_is_told() {
   let fake = FakeIncus::start("unmarked");
-  fake.set("broken-PATCH-projects", "");
-  let res = deploy(&fake, fake.stack("app"), &[]).await;
-  failed(&res.logs, "Mark Incus Project", "it broke");
-  assert!(!fake.record("app").unwrap().marked);
-  // It is still Komodo's, and the next deploy marks it.
-  fake.unset("broken-PATCH-projects");
+  for marker in ["broken-POST-projects", "notfound-POST-projects"] {
+    fake.set(marker, "");
+    let res = deploy(&fake, fake.stack("app"), &[]).await;
+    assert!(!res.deployed);
+    failed(&res.logs, "Write Deploy Record", "Failed to create");
+    assert!(fake.record("app").is_none());
+    assert_eq!(fake.calls(), ["app: config"]);
+    fake.unset(marker);
+  }
   ok(&deploy(&fake, fake.stack("app"), &[]).await);
   assert!(fake.record("app").unwrap().marked);
 }
@@ -525,10 +528,10 @@ async fn commands_run_with_the_files_of_the_deploy() {
     ["db-1 Running", "web-1 Stopped"]
   );
 
-  // It exits 0, but one still runs.
+  // It exits 0, but one is not stopped.
   fake.set("protected-db-1", "");
   let log = run("app", "stop").await;
-  failed(&[log], "Compose Command", "still running: db-1");
+  failed(&[log], "Compose Command", "not stopped: db-1");
   let log = run("app", "stop -- web").await;
   assert!(log.success, "{log:#?}");
   fake.unset("protected-db-1");
@@ -721,4 +724,213 @@ async fn requests_go_to_incus() {
   drop(fake);
   // A Docker host isn't held back.
   super::check_supported(&refused).unwrap();
+}
+
+#[tokio::test]
+async fn r01_secret_in_extra_args_error() {
+  let fake = FakeIncus::start("r01");
+  // extra_args
+  let mut stack = fake.stack("app");
+  stack.config.extra_args =
+    vec![String::from("--build-arg PW=it's-hunter2")];
+  let mut request = fake.up(stack, &[]);
+  request
+    .replacers
+    .push((String::from("it's-hunter2"), String::from("PW")));
+  let res = up(request, &args()).await.unwrap();
+  assert!(!res.deployed);
+  failed(&res.logs, "Compose Up", "extra_args");
+  assert!(!format!("{:?}", res.logs).contains("hunter2"));
+
+  // build_extra_args
+  let mut stack = fake.stack("app");
+  stack.config.run_build = true;
+  stack.config.build_extra_args =
+    vec![String::from("--build-arg PW=it's-hunter2")];
+  let mut request = fake.up(stack, &[]);
+  request
+    .replacers
+    .push((String::from("it's-hunter2"), String::from("PW")));
+  let res = up(request, &args()).await.unwrap();
+  assert!(!res.deployed);
+  failed(&res.logs, "Compose Build", "build_extra_args");
+  assert!(!format!("{:?}", res.logs).contains("hunter2"));
+}
+
+#[tokio::test]
+async fn r02c_a_deploy_which_ran_nothing_does_not_claim_the_name() {
+  let fake = FakeIncus::start("r02c");
+  let mut stack = fake.stack("app");
+  stack.config.extra_args = vec![String::from("'open")];
+  assert!(!deploy(&fake, stack, &[]).await.deployed);
+  assert_eq!(fake.calls(), ["app: config"]);
+  assert!(fake.record("app").is_none());
+  fake.project("app", None);
+  fake.service("app", "precious");
+  let log = run("app", "down").await;
+  assert!(!log.success);
+  assert_eq!(
+    fake.instances("app"),
+    ["precious-1 Running"],
+    "{log:#?}"
+  );
+  assert!(incus_lists().await.unwrap().containers.is_empty());
+}
+
+#[tokio::test]
+async fn unmarked_record_never_claims_a_hand_made_project() {
+  let fake = FakeIncus::start("unmarked-record");
+  // Simulate an unmarked record left on disk (e.g. after a crash/restart).
+  let records_dir = fake.path("root/incus/records");
+  std::fs::create_dir_all(&records_dir).unwrap();
+  let mut rec = super::record::tests::record("app", false);
+  rec.files.directory = fake.path("app").display().to_string();
+  rec.files.files =
+    vec![fake.path("app/compose.yaml").display().to_string()];
+  rec.files.env_files = Vec::new();
+  std::fs::write(
+    records_dir.join("app.json"),
+    serde_json::to_vec(&rec).unwrap(),
+  )
+  .unwrap();
+  fake.project("app", None);
+  fake.service("app", "precious");
+  assert!(incus_lists().await.unwrap().containers.is_empty());
+  let log = run("app", "down").await;
+  failed(&[log], "Compose Command", "not created by Komodo");
+  assert_eq!(fake.instances("app"), ["precious-1 Running"]);
+}
+
+#[tokio::test]
+async fn r03_delete_still_running_is_reported_not_done() {
+  let fake = FakeIncus::start("r03");
+  ok(&deploy(&fake, fake.stack("app"), &[]).await);
+  fake.instance(
+    "app",
+    "ic-seed",
+    json!({ "user.incus-compose.temp": "true" }),
+  );
+  fake.set("slow-ic-seed", "");
+  let log = run("app", "down").await;
+  assert_eq!(fake.instances("app"), ["ic-seed Running"]);
+  assert!(!log.success, "{log:#?}");
+  assert!(log.stderr.contains("ic-seed"), "{log:#?}");
+
+  // If the operation timed out but a fresh list shows the instance is
+  // gone, delete counts as done.
+  fake.unset("slow-ic-seed");
+  fake.set("slow-gone-ic-seed", "");
+  let log = run("app", "down").await;
+  assert!(log.success, "{log:#?}");
+  assert!(fake.instances("app").is_empty());
+}
+
+#[tokio::test]
+async fn r04_stop_fails_for_any_non_stopped_status() {
+  let fake = FakeIncus::start("r04");
+  ok(&deploy(&fake, fake.stack("app"), &[]).await);
+  fake.set("protected-web-1", "");
+  for (status, code) in
+    [("Frozen", 110), ("Error", 112), ("Ready", 113)]
+  {
+    let path = fake.path("instances/app/web-1");
+    let mut web: serde_json::Value =
+      serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    web["status"] = json!(status);
+    web["status_code"] = json!(code);
+    std::fs::write(&path, web.to_string()).unwrap();
+    let log = run("app", "stop").await;
+    failed(&[log], "Compose Command", "not stopped: web-1");
+  }
+}
+
+#[tokio::test]
+async fn r05_rename_underscore_to_dash_explains_what_to_do() {
+  let fake = FakeIncus::start("r05");
+  ok(&deploy(&fake, fake.stack("my_app"), &[]).await);
+  let mut stack = fake.stack("my-app");
+  stack.info.deployed_project_name = Some(String::from("my_app"));
+  let res = deploy(&fake, stack.clone(), &[]).await;
+  assert!(!res.deployed);
+  failed(
+    &res.logs,
+    "Check Incus Project",
+    "incus project delete my-app",
+  );
+  assert!(run("my_app", "down").await.success);
+  let res = deploy(&fake, stack, &[]).await;
+  assert!(!res.deployed);
+  failed(
+    &res.logs,
+    "Check Incus Project",
+    "already held by compose project 'my_app'",
+  );
+}
+
+#[tokio::test]
+async fn r06_oneoff_left_after_down() {
+  let fake = FakeIncus::start("r06");
+  ok(&deploy(&fake, fake.stack("app"), &[]).await);
+  fake.instance(
+    "app",
+    "web-run-1",
+    json!({ "user.incus-compose.oneoff": "true" }),
+  );
+  fake.set("protected-web-run-1", "");
+  let log = run("app", "down").await;
+  assert_eq!(fake.instances("app"), ["web-run-1 Running"]);
+  failed(&[log], "Compose Command", "still there: web-run-1");
+}
+
+#[tokio::test]
+async fn r07_network_left_after_down() {
+  let fake = FakeIncus::start("r07");
+  ok(&deploy(&fake, fake.stack("app"), &[]).await);
+  // Host/unrelated networks are ignored; this project's managed
+  // network fails full destroy and is named.
+  fake.set(
+    "networks.json",
+    &json!([
+      { "name": "lo", "managed": false, "project": "default", "config": {} },
+      { "name": "incusbr0", "managed": true, "project": "default", "config": {} },
+      {
+        "name": "other-default",
+        "managed": true,
+        "project": "default",
+        "config": {
+          "user.incus-compose.managed": "true",
+          "user.label.incus-compose.project": "other"
+        }
+      },
+      {
+        "name": "app-default",
+        "managed": true,
+        "project": "default",
+        "config": {
+          "user.incus-compose.managed": "true",
+          "user.label.incus-compose.project": "app"
+        }
+      }
+    ])
+    .to_string(),
+  );
+  let log = run("app", "down").await;
+  failed(
+    &[log],
+    "Compose Command",
+    "these networks are still there: app-default",
+  );
+
+  // Once the project's network is gone, full destroy succeeds even
+  // with host/other networks present.
+  fake.set(
+    "networks.json",
+    &json!([
+      { "name": "lo", "managed": false, "project": "default", "config": {} },
+      { "name": "incusbr0", "managed": true, "project": "default", "config": {} }
+    ])
+    .to_string(),
+  );
+  let log = run("app", "down").await;
+  assert!(log.success, "{log:#?}");
 }

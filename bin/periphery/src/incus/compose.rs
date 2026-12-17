@@ -31,7 +31,10 @@ use super::{
   client::{IncusClient, IncusInstance},
   config,
   host::{helper_image, incus_compose_version},
-  lists::{is_helper, is_temporary, service_of},
+  lists::{
+    is_helper, is_project_network, is_sidecar, is_temporary,
+    service_of,
+  },
   record::{self, ComposeFiles, DeployRecord, Ownership},
 };
 
@@ -188,14 +191,44 @@ pub async fn up(
     }
   }
 
-  // The commands below can create the Incus project.
+  // Parse extra args before writing the deploy record or creating
+  // the Incus project.
+  let build_extra_args = if stack.config.run_build {
+    match split_args(
+      "build_extra_args",
+      &stack.config.build_extra_args,
+    ) {
+      Ok(args) => args,
+      Err(e) => {
+        res.logs.push(error_log("Compose Build", e));
+        return Ok(res);
+      }
+    }
+  } else {
+    Vec::new()
+  };
+  let up_extra_args =
+    match split_args("extra_args", &stack.config.extra_args)
+      .and_then(translate_flags)
+    {
+      Ok(args) => args,
+      Err(e) => {
+        res.logs.push(error_log("Compose Up", e));
+        return Ok(res);
+      }
+    };
+
+  // The commands below use the Incus project.
   let takes_down = matches!(ownership, Ownership::Own(_));
   let record = match record::begin_deploy(
+    &client,
     &project,
     ownership,
     files.clone(),
     version,
-  ) {
+  )
+  .await
+  {
     Ok(record) => record,
     Err(e) => {
       res.logs.push(error_log("Write Deploy Record", e));
@@ -206,9 +239,7 @@ pub async fn up(
   let steps = async {
     if stack.config.run_build {
       let args = with_services(
-        ["build".to_string()]
-          .into_iter()
-          .chain(split_args(&stack.config.build_extra_args)?),
+        ["build".to_string()].into_iter().chain(build_extra_args),
         &services,
       );
       if !push(&mut res, run.step("Compose Build", &args).await) {
@@ -261,9 +292,7 @@ pub async fn up(
     if stack.config.force_recreate {
       args.push("--recreate".to_string());
     }
-    args.extend(translate_flags(split_args(
-      &stack.config.extra_args,
-    )?)?);
+    args.extend(up_extra_args);
     let args = with_services(args, &services);
     let mut log = run.step("Compose Up", &args).await;
     if !log.success && deploy.is_cancelled() {
@@ -276,11 +305,6 @@ pub async fn up(
   };
   if let Err(e) = steps.await {
     res.logs.push(error_log("Compose Up", e));
-  }
-
-  // Also after a failed or cancelled step: the project may exist.
-  if let Err(e) = record::mark(&client, &record).await {
-    res.logs.push(error_log("Mark Incus Project", e));
   }
 
   if res.deployed
@@ -356,13 +380,15 @@ pub async fn pull(
     )?;
     let version = incus_compose_version().await?;
     let ownership = record::ownership(&client, &project).await?;
-    // `pull` creates the Incus project, to put the images in.
-    let record = record::begin_deploy(
+    // `pull` uses the Incus project, to put the images in.
+    let _record = record::begin_deploy(
+      &client,
       &project,
       ownership,
       files.clone(),
       version,
-    )?;
+    )
+    .await?;
     let run = Run {
       project: &project,
       files: &files,
@@ -371,7 +397,7 @@ pub async fn pull(
     };
     let log = run.step("Compose Pull", &pull_args(&services)).await;
     res.logs.push(log);
-    record::mark(&client, &record).await
+    anyhow::Ok(())
   };
   if let Err(e) = pull.await {
     res.logs.push(error_log("Compose Pull", e));
@@ -541,12 +567,17 @@ async fn execute_inner(
   // Containers of services which aren't in the files any more are
   // not seen by incus-compose.
   if command == "stop" && log.success {
-    let running =
-      remaining(&client, &record, &services, |instance| {
-        instance.status == "Running"
+    let not_stopped =
+      remaining(&client, &record, &services, false, |instance| {
+        instance.status != "Stopped" || instance.status_code != 102
       })
       .await;
-    fail_if_remaining(&mut log, running, "still running");
+    fail_if_remaining(
+      &mut log,
+      not_stopped,
+      "instances",
+      "not stopped",
+    );
   }
   Ok(log)
 }
@@ -632,8 +663,14 @@ async fn run_down(
     .await;
   // It exits 0 also when it couldn't delete one.
   if log.success {
-    let mut left =
-      remaining(client, record, services, |_| true).await;
+    let mut left = remaining(
+      client,
+      record,
+      services,
+      services.is_empty(),
+      |_| true,
+    )
+    .await;
     if services.is_empty() {
       left = match (left, remove_temporary(client, record).await) {
         (Ok(mut left), Ok(temporary)) => {
@@ -643,7 +680,16 @@ async fn run_down(
         (Err(e), _) | (_, Err(e)) => Err(e),
       };
     }
-    fail_if_remaining(&mut log, left, "still there");
+    fail_if_remaining(&mut log, left, "instances", "still there");
+    if services.is_empty() {
+      let left_networks = remaining_networks(client, record).await;
+      fail_if_remaining(
+        &mut log,
+        left_networks,
+        "networks",
+        "still there",
+      );
+    }
   }
   log
 }
@@ -670,10 +716,13 @@ async fn remove_temporary(
 }
 
 /// The containers of the services (all, if empty) which match.
+/// When `include_oneoff` is true (full destroy), one-off instances
+/// are included so none can be left behind silently.
 async fn remaining(
   client: &IncusClient,
   record: &DeployRecord,
   services: &[String],
+  include_oneoff: bool,
   matches: impl Fn(&IncusInstance) -> bool,
 ) -> anyhow::Result<Vec<String>> {
   Ok(
@@ -682,7 +731,12 @@ async fn remaining(
       .await?
       .into_iter()
       .filter(|instance| {
-        !is_helper(instance)
+        let skipped = if include_oneoff {
+          is_sidecar(instance) || is_temporary(instance)
+        } else {
+          is_helper(instance)
+        };
+        !skipped
           && matches(instance)
           && (services.is_empty()
             || service_of(instance).is_some_and(|service| {
@@ -694,15 +748,39 @@ async fn remaining(
   )
 }
 
+/// The managed networks of the project that are still present after a
+/// full destroy.
+async fn remaining_networks(
+  client: &IncusClient,
+  record: &DeployRecord,
+) -> anyhow::Result<Vec<String>> {
+  let mut names = client
+    .networks(&record.incus_project)
+    .await?
+    .into_iter()
+    .filter(|network| {
+      is_project_network(
+        network,
+        &record.project,
+        &record.incus_project,
+      )
+    })
+    .map(|network| network.name)
+    .collect::<Vec<_>>();
+  names.sort();
+  Ok(names)
+}
+
 fn fail_if_remaining(
   log: &mut Log,
   remaining: anyhow::Result<Vec<String>>,
+  kind: &str,
   what: &str,
 ) {
   let error = match remaining {
     Ok(names) if names.is_empty() => return,
     Ok(names) => format!(
-      "incus-compose reported success, but these instances are {what}: {}",
+      "incus-compose reported success, but these {kind} are {what}: {}",
       names.join(", ")
     ),
     Err(e) => format!("Failed to check the result | {e:#}"),
@@ -854,11 +932,13 @@ fn timeout_args(timeout: Option<u32>) -> Vec<String> {
   }
 }
 
-fn split_args(args: &[String]) -> anyhow::Result<Vec<String>> {
+fn split_args(
+  field: &str,
+  args: &[String],
+) -> anyhow::Result<Vec<String>> {
   let args = args.join(" ");
-  shlex::split(&args).with_context(|| {
-    format!("Invalid quoting in the extra args: {args}")
-  })
+  shlex::split(&args)
+    .with_context(|| format!("Invalid quoting in {field}"))
 }
 
 /// The `docker compose up` flags which incus-compose has under
@@ -963,7 +1043,10 @@ mod tests {
   #[test]
   fn docker_compose_flags_are_translated() {
     let translate = |args: &[&str]| {
-      translate_flags(split_args(&strings(args)).unwrap()).unwrap()
+      translate_flags(
+        split_args("extra_args", &strings(args)).unwrap(),
+      )
+      .unwrap()
     };
     assert_eq!(
       translate(&[
@@ -987,7 +1070,15 @@ mod tests {
       ]
     );
     translate_flags(strings(&["--timeout"])).unwrap_err();
-    split_args(&strings(&["'open"])).unwrap_err();
+    let e = split_args("extra_args", &strings(&["'secret-val"]))
+      .unwrap_err();
+    assert!(e.to_string().contains("extra_args"), "{e}");
+    assert!(!e.to_string().contains("secret-val"), "{e}");
+    let e =
+      split_args("build_extra_args", &strings(&["'build-secret"]))
+        .unwrap_err();
+    assert!(e.to_string().contains("build_extra_args"), "{e}");
+    assert!(!e.to_string().contains("build-secret"), "{e}");
     assert_eq!(timeout_args(Some(10)), ["--timeout", "10s"]);
   }
 
@@ -1078,11 +1169,17 @@ mod tests {
   #[test]
   fn instances_left_behind_fail_the_log() {
     let mut log = Log::simple("Compose Down", String::from("done"));
-    fail_if_remaining(&mut log, Ok(Vec::new()), "still there");
+    fail_if_remaining(
+      &mut log,
+      Ok(Vec::new()),
+      "instances",
+      "still there",
+    );
     assert!(log.success);
     fail_if_remaining(
       &mut log,
       Ok(strings(&["web-1"])),
+      "instances",
       "still there",
     );
     assert!(!log.success);
@@ -1092,6 +1189,7 @@ mod tests {
     fail_if_remaining(
       &mut log,
       Err(anyhow!("it broke")),
+      "instances",
       "still there",
     );
     assert_eq!(
