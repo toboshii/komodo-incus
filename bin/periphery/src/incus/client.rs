@@ -7,7 +7,7 @@ use anyhow::{Context, anyhow};
 use reqwest::{Method, StatusCode};
 use serde::{Deserialize, Deserializer, de::DeserializeOwned};
 
-use crate::config::periphery_config;
+use super::config;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -16,7 +16,7 @@ pub struct IncusClient(reqwest::Client);
 impl IncusClient {
   /// For the socket in the config. Doesn't connect yet.
   pub fn new() -> anyhow::Result<IncusClient> {
-    Self::for_socket(&periphery_config().incus_socket)
+    Self::for_socket(&config().incus_socket)
   }
 
   fn for_socket(socket: &Path) -> anyhow::Result<IncusClient> {
@@ -176,7 +176,7 @@ impl IncusClient {
     let response = request.send().await.with_context(|| {
       format!(
         "Failed to reach Incus at {}",
-        periphery_config().incus_socket.display()
+        config().incus_socket.display()
       )
     })?;
     let status = response.status();
@@ -226,13 +226,11 @@ where
 pub struct IncusServer {
   #[serde(default, deserialize_with = "null_default")]
   pub config: HashMap<String, serde_json::Value>,
-  #[serde(default)]
   pub environment: IncusEnvironment,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct IncusEnvironment {
-  #[serde(default)]
   pub server_version: String,
 }
 
@@ -248,11 +246,10 @@ pub struct IncusProject {
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct IncusInstance {
   pub name: String,
-  #[serde(default)]
+  // Required: without them a container would be left out, or shown
+  // in a wrong state.
   pub project: String,
-  #[serde(default)]
   pub status: String,
-  #[serde(default)]
   pub status_code: u32,
   #[serde(default)]
   pub created_at: String,
@@ -265,9 +262,7 @@ pub struct IncusInstance {
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct IncusImage {
   pub fingerprint: String,
-  #[serde(default)]
   pub project: String,
-  #[serde(default)]
   pub size: i64,
   #[serde(default)]
   pub created_at: String,

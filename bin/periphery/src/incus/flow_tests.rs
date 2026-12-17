@@ -1,0 +1,717 @@
+//! Whole requests against the fake Incus host ([super::fake]): what
+//! runs, what is refused, and what a failure leaves.
+
+use komodo_client::entities::{SystemCommand, update::Log};
+use mogh_resolver::Resolve;
+use periphery_client::api::{
+  DeployStackResponse, compose::*, docker::PruneImages,
+  poll::PollStatus,
+};
+use serde_json::json;
+use uuid::Uuid;
+
+use super::{
+  compose::{execute, pull, up},
+  fake::FakeIncus,
+  lists::incus_lists,
+};
+use crate::api::{Args, PeripheryRequest};
+
+fn args() -> Args {
+  Args {
+    core: String::from("core"),
+    id: Uuid::new_v4(),
+  }
+}
+
+async fn deploy(
+  fake: &FakeIncus,
+  stack: komodo_client::entities::stack::Stack,
+  services: &[&str],
+) -> DeployStackResponse {
+  up(fake.up(stack, services), &args()).await.unwrap()
+}
+
+async fn run(project: &str, command: &str) -> Log {
+  execute(ComposeExecution {
+    project: project.to_string(),
+    command: command.to_string(),
+  })
+  .await
+}
+
+#[track_caller]
+fn ok(res: &DeployStackResponse) {
+  assert!(res.deployed, "{:#?}", res.logs);
+  assert!(res.logs.iter().all(|log| log.success), "{:#?}", res.logs);
+}
+
+/// The last log failed at this stage, with this in its output.
+#[track_caller]
+fn failed(logs: &[Log], stage: &str, text: &str) {
+  let log = logs.last().unwrap();
+  assert!(!log.success, "{log:#?}");
+  assert_eq!(log.stage, stage, "{logs:#?}");
+  assert!(log.stderr.contains(text), "{log:#?}");
+}
+
+#[tokio::test]
+async fn a_deploy_makes_the_project_komodos() {
+  let fake = FakeIncus::start("deploy");
+  fake.set(
+    "config",
+    "services: {web: {image: 'nginx:hush'}, db: {image: pg}}",
+  );
+  let mut request = fake.up(fake.stack("my_app"), &[]);
+  request
+    .replacers
+    .push((String::from("hush"), String::from("SECRET")));
+  let res = up(request, &args()).await.unwrap();
+  ok(&res);
+  assert_eq!(fake.calls(), ["my_app: config", "my_app: up -d"]);
+  let files = std::fs::read_to_string(fake.path("files")).unwrap();
+  assert!(files.contains("/app/compose.yaml"), "{files}");
+  assert_eq!(
+    fake.instances("my-app"),
+    ["db-1 Running", "web-1 Running"]
+  );
+
+  let record = fake.record("my-app").unwrap();
+  assert!(record.marked);
+  assert_eq!(record.project, "my_app");
+  assert_eq!(record.incus_compose_version.unwrap(), "1.5.0");
+  // The other keys of the project are kept.
+  assert_eq!(
+    fake.project_config("my-app"),
+    json!({ "user.keep": "me", "user.komodo.record": record.id })
+  );
+
+  let images = res
+    .services
+    .iter()
+    .map(|s| s.image.as_str())
+    .collect::<Vec<_>>();
+  assert_eq!(images.len(), 2);
+  // Core needs the real image, the shown config has no secret.
+  assert!(images.contains(&"nginx:hush"));
+  let shown = res.merged_config.unwrap();
+  assert!(shown.contains("nginx:<SECRET>"), "{shown}");
+  assert!(
+    res.logs.iter().all(|log| !log.stdout.contains("hush")),
+    "{:#?}",
+    res.logs
+  );
+
+  // Again: the same record.
+  ok(&deploy(&fake, fake.stack("my_app"), &["web"]).await);
+  assert_eq!(
+    fake.calls(),
+    ["my_app: config", "my_app: up -d -- web"]
+  );
+  assert_eq!(fake.record("my-app").unwrap().id, record.id);
+}
+
+#[tokio::test]
+async fn a_project_made_by_hand_is_never_changed() {
+  let fake = FakeIncus::start("foreign");
+  fake.project("app", None);
+  fake.service("app", "web");
+  let before = fake.project_config("app");
+  let refused = "not created by Komodo";
+
+  let mut stack = fake.stack("app");
+  stack.config.destroy_before_deploy = true;
+  stack.config.pre_deploy = SystemCommand {
+    path: String::new(),
+    command: format!("touch {}", fake.path("hook-ran").display()),
+    shell_mode: false,
+  };
+  let res = deploy(&fake, stack.clone(), &[]).await;
+  assert!(!res.deployed);
+  failed(&res.logs, "Check Incus Project", refused);
+  let res = pull(fake.pull(stack), &args()).await.unwrap();
+  failed(&res.logs, "Compose Pull", refused);
+  for command in
+    ["start", "stop", "restart", "pause", "unpause", "down"]
+  {
+    failed(&[run("app", command).await], "Compose Command", refused);
+  }
+
+  assert!(fake.calls().is_empty());
+  assert!(!fake.path("hook-ran").exists());
+  assert_eq!(fake.project_config("app"), before);
+  assert_eq!(fake.instances("app"), ["web-1 Running"]);
+  assert!(fake.record("app").is_none());
+  assert!(incus_lists().await.unwrap().containers.is_empty());
+
+  // Neither is one under the name the Stack had before.
+  let mut stack = fake.stack("other");
+  stack.info.deployed_project_name = Some(String::from("app"));
+  let res = deploy(&fake, stack, &[]).await;
+  failed(&res.logs, "Check Incus Project", refused);
+  assert!(fake.calls().is_empty());
+}
+
+#[tokio::test]
+async fn unsupported_settings_stop_a_deploy_and_a_pull() {
+  let fake = FakeIncus::start("unsupported");
+  let mut stack = fake.stack("app");
+  stack.config.registry_provider = String::from("ghcr.io");
+  stack.config.registry_account = String::from("me");
+  let res = deploy(&fake, stack.clone(), &[]).await;
+  failed(&res.logs, "Check Stack", "registry account");
+  let mut request = fake.pull(stack);
+  let res = pull(request.clone(), &args()).await.unwrap();
+  failed(&res.logs, "Check Stack", "registry account");
+  // Only the files are written: nothing needs the registry.
+  request.write_only = true;
+  let res = pull(request, &args()).await.unwrap();
+  assert!(res.logs.iter().all(|log| log.success), "{:#?}", res.logs);
+  assert!(fake.calls().is_empty());
+  assert!(fake.record("app").is_none());
+}
+
+#[tokio::test]
+async fn a_deploy_stops_at_the_step_which_fails() {
+  let fake = FakeIncus::start("fails");
+  let mut stack = fake.stack("app");
+  stack.config.run_build = true;
+  stack.config.auto_pull = true;
+  stack.config.force_recreate = true;
+  stack.config.build_extra_args = vec![String::from("--no-cache")];
+  stack.config.extra_args = vec![String::from("--timeout 5")];
+  let ran = [
+    "app: config",
+    "app: build --no-cache",
+    "app: pull --ignore-buildable",
+    "app: up -d --recreate --timeout 5s",
+  ];
+  for (n, (command, stage)) in [
+    ("config", "Compose Config"),
+    ("build", "Compose Build"),
+    ("pull", "Compose Pull"),
+    ("up", "Compose Up"),
+  ]
+  .into_iter()
+  .enumerate()
+  {
+    // `up --help`, which is checked before, has to work.
+    let marker = match command {
+      "up" => String::from("broken-up"),
+      command => format!("fail-{command}"),
+    };
+    fake.set(&marker, "");
+    let res = deploy(&fake, stack.clone(), &[]).await;
+    assert!(!res.deployed, "{command}");
+    failed(&res.logs, stage, &format!("broken {command}"));
+    assert_eq!(fake.calls(), ran[..n], "{command}");
+    // Komodo's from the first command which creates the project.
+    assert_eq!(fake.record("app").is_some(), n > 0, "{command}");
+    fake.unset(&marker);
+  }
+  // The project of the failed deploy isn't refused.
+  assert!(fake.record("app").unwrap().marked);
+  ok(&deploy(&fake, stack.clone(), &[]).await);
+  assert_eq!(fake.calls(), ran);
+
+  fake.set("config", "services: [");
+  let res = deploy(&fake, stack.clone(), &[]).await;
+  failed(&res.logs, "Parse Compose Services", "parse compose");
+  assert_eq!(fake.calls(), ["app: config"]);
+  fake.set("config", "services: {}");
+
+  for args in ["'open", "--timeout"] {
+    stack.config.extra_args = vec![args.to_string()];
+    let res = deploy(&fake, stack.clone(), &[]).await;
+    assert!(!res.deployed);
+    failed(&res.logs, "Compose Up", "");
+    assert_eq!(fake.calls(), ran[..3]);
+  }
+}
+
+#[tokio::test]
+async fn nothing_runs_when_the_host_cant_be_checked() {
+  let fake = FakeIncus::start("unchecked");
+  let stack = fake.stack("app");
+  let stage = "Check Incus Project";
+
+  fake.set("broken-GET-projects", "");
+  let res = deploy(&fake, stack.clone(), &[]).await;
+  failed(&res.logs, stage, "it broke");
+  let log = run("app", "stop").await;
+  failed(&[log], "Compose Command", "it broke");
+  incus_lists().await.unwrap_err();
+  fake.unset("broken-GET-projects");
+
+  fake.set("up-help", "--detach");
+  let res = deploy(&fake, stack.clone(), &[]).await;
+  failed(&res.logs, stage, "too old");
+  let res = pull(fake.pull(stack.clone()), &args()).await.unwrap();
+  failed(&res.logs, "Compose Pull", "too old");
+  fake.set("up-help", "--remove-orphans");
+
+  fake.set("fail-version", "");
+  let res = deploy(&fake, stack.clone(), &[]).await;
+  failed(&res.logs, stage, "broken version");
+  fake.unset("fail-version");
+
+  let mut missing = stack.clone();
+  missing.config.file_paths = vec![String::from("gone.yaml")];
+  let res = deploy(&fake, missing.clone(), &[]).await;
+  assert!(res.logs.iter().any(|log| !log.success));
+  assert_eq!(res.missing_files.len(), 1);
+  let res = pull(fake.pull(missing), &args()).await.unwrap();
+  assert!(res.logs.iter().any(|log| !log.success));
+  assert_eq!(res.missing_files, ["gone.yaml"]);
+  assert!(fake.calls().is_empty());
+
+  // The record has to be there before the project is.
+  fake.set("root", "a file, not a directory");
+  let res = deploy(&fake, stack, &[]).await;
+  assert!(!res.deployed);
+  assert!(res.logs.iter().any(|log| !log.success));
+  assert!(!fake.path("projects/app").exists());
+}
+
+#[tokio::test]
+async fn a_record_which_cant_be_written_stops_the_deploy() {
+  let fake = FakeIncus::start("unwritable");
+  let records = fake.path("root/incus/records");
+  // The file of the record is taken by a directory which isn't empty.
+  std::fs::create_dir_all(records.join("app.json/x")).unwrap();
+  let res = deploy(&fake, fake.stack("app"), &[]).await;
+  failed(&res.logs, "Check Incus Project", "Failed to read");
+  assert!(fake.calls().is_empty());
+  let log = run("app", "down").await;
+  failed(&[log], "Compose Command", "Failed to read");
+}
+
+#[tokio::test]
+async fn a_project_which_cant_be_marked_is_told() {
+  let fake = FakeIncus::start("unmarked");
+  fake.set("broken-PATCH-projects", "");
+  let res = deploy(&fake, fake.stack("app"), &[]).await;
+  failed(&res.logs, "Mark Incus Project", "it broke");
+  assert!(!fake.record("app").unwrap().marked);
+  // It is still Komodo's, and the next deploy marks it.
+  fake.unset("broken-PATCH-projects");
+  ok(&deploy(&fake, fake.stack("app"), &[]).await);
+  assert!(fake.record("app").unwrap().marked);
+}
+
+#[tokio::test]
+async fn the_hooks_run_around_the_deploy() {
+  let fake = FakeIncus::start("hooks");
+  let hook = |command: &str| SystemCommand {
+    path: String::new(),
+    command: command.to_string(),
+    shell_mode: true,
+  };
+  let mut stack = fake.stack("app");
+  stack.config.pre_deploy = hook("echo no >&2; exit 1");
+  stack.config.post_deploy = hook("echo after");
+  let res = deploy(&fake, stack.clone(), &[]).await;
+  failed(&res.logs, "Pre Deploy", "no");
+  assert!(fake.calls().is_empty());
+
+  stack.config.pre_deploy = hook("echo before");
+  let res = deploy(&fake, stack.clone(), &[]).await;
+  ok(&res);
+  let stages = res
+    .logs
+    .iter()
+    .map(|log| log.stage.as_str())
+    .collect::<Vec<_>>();
+  assert_eq!(
+    stages,
+    ["Pre Deploy", "Compose Config", "Compose Up", "Post Deploy"]
+  );
+  fake.set("broken-up", "");
+  let res = deploy(&fake, stack, &[]).await;
+  failed(&res.logs, "Compose Up", "broken up");
+}
+
+#[tokio::test]
+async fn destroy_before_deploy_takes_down_what_is_there() {
+  let fake = FakeIncus::start("destroy-before");
+  let mut stack = fake.stack("app");
+  stack.config.destroy_before_deploy = true;
+  ok(&deploy(&fake, stack.clone(), &[]).await);
+  assert_eq!(fake.calls(), ["app: config", "app: up -d"]);
+  ok(&deploy(&fake, stack.clone(), &[]).await);
+  assert_eq!(
+    fake.calls(),
+    ["app: config", "app: down --remove-orphans", "app: up -d"]
+  );
+  ok(&deploy(&fake, stack.clone(), &["web"]).await);
+  assert_eq!(
+    fake.calls(),
+    [
+      "app: config",
+      "app: down --no-deps --no-networks -- web",
+      "app: up -d -- web"
+    ]
+  );
+  fake.set("protected-web-1", "");
+  let res = deploy(&fake, stack, &[]).await;
+  assert!(!res.deployed);
+  failed(&res.logs, "Compose Down", "still there: web-1");
+  assert_eq!(
+    fake.calls(),
+    ["app: config", "app: down --remove-orphans"]
+  );
+}
+
+#[tokio::test]
+async fn a_rename_moves_the_whole_project() {
+  let fake = FakeIncus::start("rename");
+  ok(&deploy(&fake, fake.stack("old"), &[]).await);
+  let mut stack = fake.stack("new");
+  stack.info.deployed_project_name = Some(String::from("old"));
+  fake.calls();
+
+  fake.set("protected-web-1", "");
+  let res = deploy(&fake, stack.clone(), &[]).await;
+  failed(&res.logs, "Compose Down", "still there: web-1");
+  assert_eq!(
+    fake.calls(),
+    ["new: config", "old: down --remove-orphans"]
+  );
+  fake.unset("protected-web-1");
+
+  let res = deploy(&fake, stack.clone(), &["web"]).await;
+  ok(&res);
+  let told = &res.logs[0];
+  assert_eq!(told.stage, "Deploy All Services");
+  assert_eq!(
+    fake.calls(),
+    ["new: config", "old: down --remove-orphans", "new: up -d"]
+  );
+  assert!(fake.instances("old").is_empty());
+  assert_eq!(fake.instances("new").len(), 2);
+
+  // The old project went another way.
+  stack.info.deployed_project_name = Some(String::from("gone"));
+  ok(&deploy(&fake, stack, &[]).await);
+  assert_eq!(fake.calls(), ["new: config", "new: up -d"]);
+
+  // Not a rename: the services are the ones asked for.
+  let res = deploy(&fake, fake.stack("new"), &["web"]).await;
+  ok(&res);
+  assert_eq!(fake.calls(), ["new: config", "new: up -d -- web"]);
+}
+
+/// `down` of the old project reads its own files, if they are there.
+#[tokio::test]
+async fn a_renamed_project_is_taken_down_with_its_files() {
+  let fake = FakeIncus::start("rename-files");
+  let files = || std::fs::read_to_string(fake.path("files")).unwrap();
+  let mut old = fake.stack("old");
+  fake.set("app/old.yaml", "services: {}\n");
+  old.config.file_paths = vec![String::from("old.yaml")];
+  let mut new = fake.stack("new");
+  new.info.deployed_project_name = Some(String::from("old"));
+  // `up` doesn't get to write the files it was given.
+  for (gone, expected) in
+    [(false, "old.yaml"), (true, "compose.yaml")]
+  {
+    ok(&deploy(&fake, old.clone(), &[]).await);
+    if gone {
+      fake.unset("app/old.yaml");
+    }
+    fake.set("protected-web-1", "");
+    deploy(&fake, new.clone(), &[]).await;
+    assert!(files().contains(expected), "{}", files());
+    fake.unset("protected-web-1");
+  }
+}
+
+#[tokio::test]
+async fn a_cancelled_deploy_says_what_it_left() {
+  let fake = FakeIncus::start("cancel");
+  fake.set("hang-up", "");
+  let args = args();
+  let stack = fake.stack("app");
+  let id = stack.id.clone();
+  let cancel = async {
+    while !fake.path("hanging").exists() {
+      tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    crate::deploy::cancel(&id, Some(args.id)).await.unwrap();
+  };
+  let (res, _) =
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+      let deploy = up(fake.up(stack.clone(), &[]), &args);
+      tokio::pin!(deploy, cancel);
+      // A deploy which ends by itself isn't waited on.
+      tokio::select! {
+        res = &mut deploy => panic!("{:#?}", res.unwrap().logs),
+        _ = &mut cancel => (deploy.await, ()),
+      }
+    })
+    .await
+    .unwrap();
+  let res = res.unwrap();
+  assert!(!res.deployed);
+  failed(&res.logs, "Compose Up", "Deploy again to bring it up");
+  assert!(fake.record("app").unwrap().marked);
+  fake.unset("hang-up");
+  ok(&deploy(&fake, stack.clone(), &[]).await);
+  // Only a cancel is told as one.
+  fake.set("broken-up", "");
+  let res = deploy(&fake, stack, &[]).await;
+  assert!(!res.logs.last().unwrap().stderr.contains("cancelled"));
+}
+
+#[tokio::test]
+async fn an_override_file_read_unasked_is_told() {
+  let fake = FakeIncus::start("override");
+  let mut stack = fake.stack("app");
+  fake.set("app/compose.incus.yaml", "services: {}\n");
+  let told = |res: &DeployStackResponse| {
+    res
+      .logs
+      .iter()
+      .any(|log| log.stage == "Incus Override File")
+  };
+  let res = deploy(&fake, stack.clone(), &[]).await;
+  ok(&res);
+  assert!(told(&res));
+  stack.config.file_paths = vec![
+    String::from("compose.yaml"),
+    String::from("compose.incus.yaml"),
+  ];
+  assert!(!told(&deploy(&fake, stack, &[]).await));
+}
+
+#[tokio::test]
+async fn a_pull_makes_the_project_komodos() {
+  let fake = FakeIncus::start("pull");
+  let stack = fake.stack("app");
+  fake.set("fail-pull", "");
+  let res = pull(fake.pull(stack.clone()), &args()).await.unwrap();
+  failed(&res.logs, "Compose Pull", "broken pull");
+  fake.unset("fail-pull");
+  let res = pull(fake.pull(stack), &args()).await.unwrap();
+  assert!(res.logs.iter().all(|log| log.success), "{:#?}", res.logs);
+  assert_eq!(fake.calls(), ["app: pull --ignore-buildable"]);
+  let record = fake.record("app").unwrap();
+  assert!(record.marked);
+  assert_eq!(
+    fake.project_config("app")["user.komodo.record"],
+    json!(record.id)
+  );
+}
+
+#[tokio::test]
+async fn commands_run_with_the_files_of_the_deploy() {
+  let fake = FakeIncus::start("lifecycle");
+  ok(&deploy(&fake, fake.stack("app"), &[]).await);
+  fake.calls();
+  for command in ["start", "restart", "pause", "unpause"] {
+    let log = run("app", command).await;
+    assert!(log.success, "{log:#?}");
+    assert_eq!(log.stage, "Compose Command");
+    assert_eq!(fake.calls(), [format!("app: {command}")]);
+  }
+  let log = run("app", "stop --timeout 3 -- web").await;
+  assert!(log.success, "{log:#?}");
+  assert_eq!(fake.calls(), ["app: stop --timeout 3s -- web"]);
+  assert_eq!(
+    fake.instances("app"),
+    ["db-1 Running", "web-1 Stopped"]
+  );
+
+  // It exits 0, but one still runs.
+  fake.set("protected-db-1", "");
+  let log = run("app", "stop").await;
+  failed(&[log], "Compose Command", "still running: db-1");
+  let log = run("app", "stop -- web").await;
+  assert!(log.success, "{log:#?}");
+  fake.unset("protected-db-1");
+  for command in ["stop", "down"] {
+    fake.set("broken-GET-instances", "");
+    let log = run("app", command).await;
+    failed(&[log], "Compose Command", "Failed to check the result");
+    fake.unset("broken-GET-instances");
+  }
+  fake.set("fail-stop", "");
+  let log = run("app", "stop").await;
+  failed(&[log], "Compose Command", "broken stop");
+  assert!(!run("app", "down --volumes").await.success);
+
+  fake.unset("app/compose.yaml");
+  fake.calls();
+  let log = run("app", "start").await;
+  failed(&[log], "Compose Command", "compose.yaml");
+  assert!(fake.calls().is_empty());
+}
+
+#[tokio::test]
+async fn a_destroy_leaves_no_container() {
+  let fake = FakeIncus::start("destroy");
+  ok(&deploy(&fake, fake.stack("app"), &[]).await);
+  fake.calls();
+  let temp = || {
+    fake.instance(
+      "app",
+      "ic-seed",
+      json!({ "user.incus-compose.temp": "true" }),
+    )
+  };
+  temp();
+  let log = run("app", "down --timeout 4 -- web").await;
+  assert!(log.success, "{log:#?}");
+  assert_eq!(fake.calls(), ["app: down --timeout 4s -- web"]);
+  // Only with the whole project.
+  assert_eq!(
+    fake.instances("app"),
+    ["db-1 Running", "ic-seed Running"]
+  );
+
+  fake.set("protected-ic-seed", "");
+  let log = run("app", "down").await;
+  failed(
+    &[log],
+    "Compose Command",
+    "ic-seed (Incus: Instance has delete protection enabled)",
+  );
+  fake.unset("protected-ic-seed");
+  let log = run("app", "down").await;
+  assert!(log.success, "{log:#?}");
+  assert!(fake.instances("app").is_empty());
+  // The project stays, and stays Komodo's.
+  assert!(fake.record("app").is_some());
+}
+
+#[tokio::test]
+async fn a_project_which_is_gone_isnt_made_again() {
+  let fake = FakeIncus::start("gone");
+  ok(&deploy(&fake, fake.stack("app"), &[]).await);
+  fake.calls();
+  fake.unset("projects/app");
+  let log = run("app", "start").await;
+  failed(&[log], "Compose Command", "Deploy the Stack first");
+  assert!(fake.record("app").is_some());
+  for _ in 0..2 {
+    let log = run("app", "down").await;
+    assert!(log.success, "{log:#?}");
+    assert!(log.stdout.contains("Nothing to do"), "{log:#?}");
+    assert!(fake.record("app").is_none());
+  }
+  assert!(fake.calls().is_empty());
+}
+
+#[tokio::test]
+async fn the_lists_show_the_projects_of_komodo() {
+  let fake = FakeIncus::start("lists");
+  fake.project("foreign", None);
+  fake.service("foreign", "web");
+  ok(&deploy(&fake, fake.stack("my_app"), &["web"]).await);
+  fake.set(
+    "images.json",
+    r#"[
+      {"fingerprint":"aa","project":"my-app","size":1},
+      {"fingerprint":"bb","project":"foreign","size":1}
+    ]"#,
+  );
+  let lists = incus_lists().await.unwrap();
+  assert_eq!(lists.images.len(), 1);
+  assert_eq!(lists.images[0].id, "aa");
+  let names =
+    lists.containers.iter().map(|c| &c.name).collect::<Vec<_>>();
+  assert_eq!(names, ["my_app-web-1"]);
+  assert_eq!(lists.projects[0].name, "my_app");
+  fake.set("root/incus/records/broken.json", "{");
+  incus_lists().await.unwrap_err();
+}
+
+#[tokio::test]
+async fn the_configured_sidecars_reach_incus_compose() {
+  let fake = FakeIncus::with_config("env", |config| {
+    config.incus_sidecar_url = String::from("https://10.0.0.1:8443");
+    config.incus_helper_version = String::from("1.4.2");
+  });
+  ok(&deploy(&fake, fake.stack("app"), &[]).await);
+  let env = std::fs::read_to_string(fake.path("env")).unwrap();
+  let image = "ghcr.io/lxc/incus-compose/ic-";
+  for line in [
+    String::from("INCUS_REMOTE=local"),
+    format!("INCUS_SOCKET={}", fake.path("sock").display()),
+    String::from("INCUS_COMPOSE_HEALTHD_INCUS=https://10.0.0.1:8443"),
+    String::from("INCUS_COMPOSE_DNS_INCUS=https://10.0.0.1:8443"),
+    format!("INCUS_COMPOSE_HEALTHD_IMAGE={image}healthd:1.4.2"),
+    format!("INCUS_COMPOSE_DNS_IMAGE={image}dns:1.4.2"),
+    format!("INCUS_COMPOSE_SLEEP_IMAGE={image}sleep:1.4.2"),
+  ] {
+    assert!(env.lines().any(|l| l == line), "{line}\n{env}");
+  }
+}
+
+/// The resolvers take the Incus branch, and the rest is refused.
+#[tokio::test]
+async fn requests_go_to_incus() {
+  let fake = FakeIncus::start("requests");
+  let args = args();
+  let stack = fake.stack("app");
+
+  let res = fake.pull(stack.clone()).resolve(&args).await.unwrap();
+  assert!(res.logs.iter().all(|log| log.success), "{:#?}", res.logs);
+  ok(&fake.up(stack, &[]).resolve(&args).await.unwrap());
+  let log = ComposeExecution {
+    project: String::from("app"),
+    command: String::from("stop"),
+  }
+  .resolve(&args)
+  .await
+  .unwrap();
+  assert!(log.success, "{log:#?}");
+  assert_eq!(
+    fake.calls(),
+    [
+      "app: pull --ignore-buildable",
+      "app: config",
+      "app: up -d",
+      "app: stop"
+    ]
+  );
+  let log = PruneImages {}.resolve(&args).await.unwrap();
+  assert!(log.stdout.contains("Nothing was done"), "{log:#?}");
+
+  let poll = || PollStatus {
+    include_stats: false,
+    include_docker: true,
+  };
+  let res = poll().resolve(&args).await.unwrap();
+  assert_eq!(res.docker.unwrap().containers.len(), 2);
+  assert!(res.docker_error.is_none());
+  let info = res.periphery_info;
+  assert_eq!(
+    info.container_runtime,
+    komodo_client::entities::server::ContainerRuntime::Incus
+  );
+  assert!(info.docker_connected);
+  assert!(info.container_terminals_disabled);
+  assert_eq!(info.incus_version.unwrap(), "7.7");
+  assert_eq!(info.incus_compose_version.unwrap(), "1.5.0");
+  assert!(info.runtime_warnings.is_empty());
+  assert_eq!(
+    info.stats_polling_rate,
+    crate::config::periphery_config().stats_polling_rate
+  );
+
+  fake.set("broken-GET-instances", "");
+  let res = poll().resolve(&args).await.unwrap();
+  assert!(res.docker.is_none());
+  assert!(res.docker_error.unwrap().contains("it broke"));
+
+  super::check_supported(&PeripheryRequest::PollStatus(poll()))
+    .unwrap();
+  let refused = PeripheryRequest::PruneSystem(
+    periphery_client::api::PruneSystem {},
+  );
+  super::check_supported(&refused).unwrap_err();
+  drop(fake);
+  // A Docker host isn't held back.
+  super::check_supported(&refused).unwrap();
+}

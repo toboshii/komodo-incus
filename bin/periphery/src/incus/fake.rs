@@ -1,0 +1,344 @@
+//! An Incus host for tests: an Incus API on a unix socket, and an
+//! `incus-compose` (`fixtures/incus-compose`, a shell script). Both
+//! work on the same files in a directory of the test, so a command
+//! changes what the API answers.
+
+use std::{cell::Cell, path::Path, sync::Arc};
+
+use axum::{
+  Router,
+  body::Bytes,
+  http::{Method, StatusCode, Uri},
+};
+use komodo_client::entities::{
+  config::periphery::PeripheryConfig,
+  server::ContainerRuntime,
+  stack::{Stack, StackConfig},
+};
+use periphery_client::api::compose::{ComposePull, ComposeUp};
+use serde_json::{Value, json};
+use tokio::net::UnixListener;
+
+use super::record::{self, DeployRecord};
+use crate::test_dir::{TestDir, test_dir};
+
+thread_local! {
+  // `#[tokio::test]` runs the whole test on its own thread.
+  static CONFIG: Cell<Option<&'static PeripheryConfig>> =
+    const { Cell::new(None) };
+}
+
+pub fn config() -> Option<&'static PeripheryConfig> {
+  CONFIG.get()
+}
+
+pub struct FakeIncus {
+  dir: Arc<TestDir>,
+}
+
+impl Drop for FakeIncus {
+  fn drop(&mut self) {
+    CONFIG.set(None);
+  }
+}
+
+impl FakeIncus {
+  pub fn start(name: &str) -> FakeIncus {
+    Self::with_config(name, |_| {})
+  }
+
+  pub fn with_config(
+    name: &str,
+    change: impl FnOnce(&mut PeripheryConfig),
+  ) -> FakeIncus {
+    let dir = Arc::new(test_dir(name));
+    for sub in ["projects", "instances", "app"] {
+      std::fs::create_dir(dir.join(sub)).unwrap();
+    }
+    // A link, not a copy: running a file just written can fail, when
+    // another test starts a process meanwhile.
+    std::os::unix::fs::symlink(
+      Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("src/incus/fixtures/incus-compose"),
+      dir.join("incus-compose"),
+    )
+    .unwrap();
+
+    let mut config = PeripheryConfig {
+      container_runtime: ContainerRuntime::Incus,
+      root_directory: dir.join("root"),
+      incus_socket: dir.join("sock"),
+      incus_compose_path: dir
+        .join("incus-compose")
+        .display()
+        .to_string(),
+      ..Default::default()
+    };
+    change(&mut config);
+    CONFIG.set(Some(Box::leak(Box::new(config))));
+
+    let fake = FakeIncus { dir };
+    fake.set("version", "incus-compose version 1.5.0");
+    fake.set("up-help", "--remove-orphans");
+    fake.set("services", "web db");
+    fake.set("config", "services: {}\n");
+    fake.set(
+      "server.json",
+      r#"{"config":{"core.https_address":"10.0.0.1:8443"},"environment":{"server_version":"7.7"}}"#,
+    );
+    let listener = UnixListener::bind(fake.dir.join("sock")).unwrap();
+    let dir = fake.dir.clone();
+    let app = Router::new().fallback(
+      move |method: Method, uri: Uri, body: Bytes| async move {
+        answer(&dir, method, uri, &body)
+      },
+    );
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    fake
+  }
+
+  pub fn path(&self, name: &str) -> std::path::PathBuf {
+    self.dir.join(name)
+  }
+
+  pub fn set(&self, name: &str, contents: &str) {
+    std::fs::write(self.dir.join(name), contents).unwrap();
+  }
+
+  pub fn unset(&self, name: &str) {
+    std::fs::remove_file(self.dir.join(name)).unwrap();
+  }
+
+  /// The incus-compose commands which ran since the last call,
+  /// without the files they were given and the `version` checks.
+  pub fn calls(&self) -> Vec<String> {
+    let calls = std::fs::read_to_string(self.dir.join("calls"))
+      .unwrap_or_default();
+    self.set("calls", "");
+    calls.lines().map(str::to_string).collect()
+  }
+
+  /// An Incus project, made by hand unless it is given a mark.
+  pub fn project(&self, name: &str, mark: Option<&str>) {
+    let config = match mark {
+      Some(id) => json!({ "user.komodo.record": id }),
+      None => json!({ "user.keep": "me" }),
+    };
+    self.set(
+      &format!("projects/{name}"),
+      &json!({ "name": name, "description": "d", "config": config })
+        .to_string(),
+    );
+    std::fs::create_dir_all(self.dir.join("instances").join(name))
+      .unwrap();
+  }
+
+  pub fn project_config(&self, name: &str) -> Value {
+    let project =
+      std::fs::read(self.dir.join("projects").join(name)).unwrap();
+    serde_json::from_slice::<Value>(&project).unwrap()["config"]
+      .take()
+  }
+
+  pub fn instance(&self, project: &str, name: &str, config: Value) {
+    self.set(
+      &format!("instances/{project}/{name}"),
+      &json!({
+        "name": name,
+        "project": project,
+        "status": "Running",
+        "status_code": 103,
+        "created_at": "2026-12-17T07:38:11.5Z",
+        "config": config,
+      })
+      .to_string(),
+    );
+  }
+
+  pub fn service(&self, project: &str, service: &str) {
+    self.instance(
+      project,
+      &format!("{service}-1"),
+      json!({ "user.label.incus-compose.service": service }),
+    );
+  }
+
+  /// `name Status`, sorted.
+  pub fn instances(&self, project: &str) -> Vec<String> {
+    let mut res = read_instances(&self.dir, Some(project))
+      .iter()
+      .map(|i| {
+        format!(
+          "{} {}",
+          i["name"].as_str().unwrap(),
+          i["status"].as_str().unwrap()
+        )
+      })
+      .collect::<Vec<_>>();
+    res.sort();
+    res
+  }
+
+  pub fn record(&self, name: &str) -> Option<DeployRecord> {
+    record::all()
+      .unwrap()
+      .into_iter()
+      .find(|record| record.incus_project == name)
+  }
+
+  /// A Stack whose files are in `app/` of the directory.
+  pub fn stack(&self, project: &str) -> Stack {
+    self.set("app/compose.yaml", "services: {}\n");
+    Stack {
+      id: format!("{project}-{}", self.dir.display()),
+      name: project.to_string(),
+      config: StackConfig {
+        files_on_host: true,
+        run_directory: self.dir.join("app").display().to_string(),
+        project_name: project.to_string(),
+        auto_pull: false,
+        ..Default::default()
+      },
+      ..Default::default()
+    }
+  }
+
+  pub fn up(&self, stack: Stack, services: &[&str]) -> ComposeUp {
+    ComposeUp {
+      stack,
+      services: services.iter().map(|s| s.to_string()).collect(),
+      repo: None,
+      git_token: None,
+      registry_token: None,
+      replacers: Vec::new(),
+    }
+  }
+
+  pub fn pull(&self, stack: Stack) -> ComposePull {
+    ComposePull {
+      stack,
+      services: Vec::new(),
+      repo: None,
+      git_token: None,
+      registry_token: None,
+      replacers: Vec::new(),
+      write_only: false,
+    }
+  }
+}
+
+fn read_instances(dir: &Path, project: Option<&str>) -> Vec<Value> {
+  let mut res = Vec::new();
+  for entry in std::fs::read_dir(dir.join("instances")).unwrap() {
+    let path = entry.unwrap().path();
+    if project.is_some_and(|project| !path.ends_with(project)) {
+      continue;
+    }
+    for entry in std::fs::read_dir(path).unwrap() {
+      let instance = std::fs::read(entry.unwrap().path()).unwrap();
+      res.push(serde_json::from_slice(&instance).unwrap());
+    }
+  }
+  res
+}
+
+/// The answers are shaped as the ones of Incus 7.7.
+fn answer(
+  dir: &Path,
+  method: Method,
+  uri: Uri,
+  body: &[u8],
+) -> (StatusCode, String) {
+  let ok = |metadata: Value| {
+    (
+      StatusCode::OK,
+      json!({ "type": "sync", "error": "", "metadata": metadata })
+        .to_string(),
+    )
+  };
+  let error = |status: StatusCode, error: &str| {
+    (
+      status,
+      json!({ "type": "error", "error": error, "metadata": null })
+        .to_string(),
+    )
+  };
+  let query = uri.query().unwrap_or_default();
+  let path = uri.path();
+  let segments =
+    path.trim_matches('/').split('/').collect::<Vec<_>>();
+  // Eg. `broken-GET-instances`.
+  let kind = segments.get(1).copied().unwrap_or("server");
+  if dir.join(format!("broken-{method}-{kind}")).exists() {
+    return error(StatusCode::INTERNAL_SERVER_ERROR, "it broke");
+  }
+  match (method.as_str(), segments.as_slice()) {
+    ("GET", ["1.0"]) => {
+      let server = std::fs::read(dir.join("server.json")).unwrap();
+      ok(serde_json::from_slice(&server).unwrap())
+    }
+    ("GET", ["1.0", "projects"]) => {
+      let projects = std::fs::read_dir(dir.join("projects"))
+        .unwrap()
+        .map(|entry| {
+          let project = std::fs::read(entry.unwrap().path()).unwrap();
+          serde_json::from_slice(&project).unwrap()
+        })
+        .collect();
+      ok(Value::Array(projects))
+    }
+    ("GET", ["1.0", "projects", name]) => {
+      match std::fs::read(dir.join("projects").join(name)) {
+        Ok(project) => ok(serde_json::from_slice(&project).unwrap()),
+        Err(_) => error(StatusCode::NOT_FOUND, "Project not found"),
+      }
+    }
+    ("PATCH", ["1.0", "projects", name]) => {
+      let mut project =
+        serde_json::from_slice::<Value>(body).unwrap();
+      project["name"] = json!(name);
+      std::fs::write(
+        dir.join("projects").join(name),
+        project.to_string(),
+      )
+      .unwrap();
+      ok(json!({}))
+    }
+    ("GET", ["1.0", "instances"]) => {
+      let project = query.split('&').find_map(|pair| {
+        pair.strip_prefix("project=").map(str::to_string)
+      });
+      if project.is_none() && !query.contains("all-projects=true") {
+        return error(StatusCode::BAD_REQUEST, "which project?");
+      }
+      ok(Value::Array(read_instances(dir, project.as_deref())))
+    }
+    ("GET", ["1.0", "images"]) => {
+      let images = std::fs::read(dir.join("images.json"))
+        .map(|images| serde_json::from_slice(&images).unwrap());
+      ok(images.unwrap_or_else(|_| json!([])))
+    }
+    ("DELETE", ["1.0", "instances", name]) => {
+      let project = query.strip_prefix("project=").unwrap();
+      let path = dir.join("instances").join(project).join(name);
+      // Incus answers at once, and tells the result in the operation.
+      let protected = dir.join(format!("protected-{name}")).exists();
+      if !path.exists() {
+        return error(StatusCode::NOT_FOUND, "Instance not found");
+      }
+      if !protected {
+        std::fs::remove_file(path).unwrap();
+      }
+      let id = if protected { "failed" } else { "done" };
+      ok(json!({ "id": id, "err": "" }))
+    }
+    ("GET", ["1.0", "operations", id, "wait"]) => {
+      let err = match *id {
+        "failed" => "Instance has delete protection enabled",
+        _ => "",
+      };
+      ok(json!({ "id": id, "err": err }))
+    }
+    _ => error(StatusCode::NOT_FOUND, "not found"),
+  }
+}

@@ -97,8 +97,9 @@ pub struct ServerListItemInfo {
   /// Whether container terminals are disabled for this Server.
   pub container_terminals_disabled: bool,
   /// The container runtime of this Server, as Periphery tells it.
-  #[serde(default)]
-  pub container_runtime: ContainerRuntime,
+  /// Not known while Periphery isn't connected.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub container_runtime: Option<ContainerRuntime>,
 }
 
 #[typeshare]

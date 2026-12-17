@@ -574,6 +574,23 @@ mod tests {
     }
   }
 
+  #[test]
+  fn a_service_is_only_taken_with_its_project() {
+    let of = |project: Option<&str>, name: &str, of_service: &str| {
+      let mut container =
+        container(project, name, ContainerStateStatusEnum::Running);
+      container.compose_service = Some(of_service.to_string());
+      is_service_container(&service("app", "web"), &container)
+    };
+    assert!(of(Some("app"), "any-name", "web"));
+    assert!(!of(Some("app"), "app-web-1", "db"));
+    // No project: by the name.
+    for project in [None, Some("")] {
+      assert!(!of(project, "any-name", "web"));
+      assert!(of(project, "app-web-1", "db"));
+    }
+  }
+
   /// A running container of the project of the Stack, `app`.
   fn running(name: &str) -> ContainerListItem {
     running_of(Some("app"), name)

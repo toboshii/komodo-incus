@@ -19,7 +19,6 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
   api::Args,
-  config::periphery_config,
   deploy::RunningDeploy,
   docker::compose::parse_compose_services,
   stack::{
@@ -30,6 +29,7 @@ use crate::{
 
 use super::{
   client::{IncusClient, IncusInstance},
+  config,
   host::{helper_image, incus_compose_version},
   lists::{is_helper, is_temporary, service_of},
   record::{self, ComposeFiles, DeployRecord, Ownership},
@@ -194,7 +194,7 @@ pub async fn up(
     &project,
     ownership,
     files.clone(),
-    Some(version),
+    version,
   ) {
     Ok(record) => record,
     Err(e) => {
@@ -361,7 +361,7 @@ pub async fn pull(
       &project,
       ownership,
       files.clone(),
-      Some(version),
+      version,
     )?;
     let run = Run {
       project: &project,
@@ -768,7 +768,7 @@ impl Run<'_> {
 
   fn command(&self, args: &[impl AsRef<str>]) -> String {
     let mut words = vec![
-      periphery_config().incus_compose_path.as_str(),
+      config().incus_compose_path.as_str(),
       "-p",
       self.project,
       "-P",
@@ -790,7 +790,7 @@ impl Run<'_> {
 }
 
 fn environment() -> Vec<(String, String)> {
-  let config = periphery_config();
+  let config = config();
   let mut env = vec![
     // The Incus the REST API reads from. Otherwise it is the default
     // remote of the user, which can be another host.
@@ -1054,6 +1054,12 @@ mod tests {
       })
     };
     check(StackConfig::default()).unwrap();
+    // Without an account there is no login to leave out.
+    check(StackConfig {
+      registry_provider: String::from("ghcr.io"),
+      ..Default::default()
+    })
+    .unwrap();
     let e = check(StackConfig {
       registry_provider: String::from("ghcr.io"),
       registry_account: String::from("me"),
@@ -1080,7 +1086,18 @@ mod tests {
       "still there",
     );
     assert!(!log.success);
-    assert!(log.stderr.contains("still there: web-1"));
+    let first = log.stderr.clone();
+    assert!(first.starts_with("incus-compose reported success"));
+    assert!(first.ends_with("still there: web-1"));
+    fail_if_remaining(
+      &mut log,
+      Err(anyhow!("it broke")),
+      "still there",
+    );
+    assert_eq!(
+      log.stderr,
+      format!("{first}\n\nFailed to check the result | it broke")
+    );
   }
 
   /// The Incus of the config, never the user's default remote.

@@ -6148,7 +6148,10 @@ export interface ServerListItemInfo {
 	terminals_disabled: boolean;
 	/** Whether container terminals are disabled for this Server. */
 	container_terminals_disabled: boolean;
-	/** The container runtime of this Server, as Periphery tells it. */
+	/**
+	 * The container runtime of this Server, as Periphery tells it.
+	 * Not known while Periphery isn't connected.
+	 */
 	container_runtime?: ContainerRuntime;
 }
 

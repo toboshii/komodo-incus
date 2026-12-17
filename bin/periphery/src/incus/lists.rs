@@ -225,12 +225,10 @@ fn convert_health(
   match config.get(HEALTH_STATUS).map(String::as_str) {
     Some("healthy") => HealthStatusEnum::Healthy,
     Some("unhealthy") => HealthStatusEnum::Unhealthy,
-    // Not checked yet. "stopped" is from before the start: this is
-    // only asked for running containers.
-    None | Some("starting" | "unknown" | "stopped") => {
-      HealthStatusEnum::Starting
-    }
-    Some(_) => HealthStatusEnum::None,
+    // Not known yet, or not a status known here: there is a check,
+    // so not None. "stopped" is from before the start, this is only
+    // asked for running containers.
+    _ => HealthStatusEnum::Starting,
   }
 }
 
@@ -280,7 +278,11 @@ fn convert_ports(
 fn project_status(states: &[ContainerStateStatusEnum]) -> String {
   let mut counts = BTreeMap::<String, usize>::new();
   for state in states {
-    *counts.entry(state.to_string()).or_default() += 1;
+    let state = match state {
+      ContainerStateStatusEnum::Empty => String::from("unknown"),
+      state => state.to_string(),
+    };
+    *counts.entry(state).or_default() += 1;
   }
   counts
     .into_iter()
@@ -473,6 +475,108 @@ mod tests {
       lists.projects[0].status.as_deref(),
       Some("exited(2)")
     );
+  }
+
+  #[test]
+  fn the_details_of_a_container_are_read() {
+    let (mut instances, projects, images) = fixture();
+    let web =
+      instances.iter_mut().find(|i| i.name == "web-1").unwrap();
+    web.expanded_devices.insert(
+      String::from("port"),
+      HashMap::from([
+        (String::from("type"), String::from("proxy")),
+        (String::from("listen"), String::from("tcp:0.0.0.0:8080")),
+        (String::from("connect"), String::from("tcp:127.0.0.1:80")),
+      ]),
+    );
+    let records = [record("ktest", false)];
+    let lists = convert(&records, &projects, &instances, &images);
+    let web = lists
+      .containers
+      .iter()
+      .find(|c| c.name == "ktest-web-1")
+      .unwrap();
+    assert_eq!(
+      web.id.as_deref(),
+      Some("30f8c9c4-56ca-4f05-8953-2266e7c23c0f")
+    );
+    assert_eq!(web.created, Some(1797493119));
+    assert_eq!(web.status.as_deref(), Some("Running"));
+    assert_eq!(web.ports.len(), 1);
+    assert_eq!(web.labels["incus-compose.service"], "web");
+    assert!(!web.labels.contains_key("user.image_alias"));
+  }
+
+  #[test]
+  fn helpers_are_no_containers() {
+    for (key, value, helper) in [
+      ("user.healthcheck.daemon", "true", true),
+      ("user.incus-compose.oneoff", "true", true),
+      ("user.incus-compose.temp", "true", true),
+      ("user.incus-compose.temp", "false", false),
+      ("user.dns.scope", "global", true),
+      ("user.dns.scope", "", false),
+      (SERVICE_LABEL, "web", false),
+    ] {
+      let instance = IncusInstance {
+        config: [(key.to_string(), value.to_string())].into(),
+        ..Default::default()
+      };
+      assert_eq!(is_helper(&instance), helper, "{key}={value}");
+    }
+  }
+
+  #[test]
+  fn states_are_read_from_the_status_code() {
+    use ContainerStateStatusEnum::*;
+    for (codes, state) in [
+      (&[103, 111, 113][..], Running),
+      (&[102], Exited),
+      (&[106], Restarting),
+      (&[107, 108], Stopping),
+      (&[109, 110], Paused),
+      (&[112], Dead),
+      // Not known here: shown as unknown.
+      (&[0, 100, 999], Empty),
+    ] {
+      for code in codes {
+        assert_eq!(convert_state(*code), state, "{code}");
+      }
+    }
+  }
+
+  #[test]
+  fn images_are_listed_once() {
+    let image = |fingerprint: &str, aliases: &[&str]| {
+      serde_json::from_value::<IncusImage>(serde_json::json!({
+        "fingerprint": fingerprint,
+        "project": "app",
+        "size": 7,
+        "created_at": "1970-01-01T00:00:05Z",
+        "aliases": aliases
+          .iter()
+          .map(|name| serde_json::json!({ "name": name }))
+          .collect::<Vec<_>>(),
+      }))
+      .unwrap()
+    };
+    let images = [
+      image("aa", &["nginx:2", "nginx:1"]),
+      image("aa", &["nginx:2"]),
+      image("bb", &[]),
+    ];
+    let images = convert_images(images.iter(), &[]);
+    let read = images
+      .iter()
+      .map(|image| (&*image.id, &*image.name, image.tags.len()))
+      .collect::<Vec<_>>();
+    // Without a tag it is named by its id.
+    assert_eq!(read, [("aa", "nginx:1", 2), ("bb", "bb", 0)]);
+    for image in images {
+      assert_eq!((image.created, image.size), (5, 7));
+      assert!(!image.in_use);
+    }
   }
 
   #[test]

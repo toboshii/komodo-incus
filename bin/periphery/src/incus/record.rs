@@ -12,9 +12,10 @@ use anyhow::{Context, anyhow};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::config::periphery_config;
-
-use super::client::{IncusClient, IncusProject};
+use super::{
+  client::{IncusClient, IncusProject},
+  config,
+};
 
 /// The config key of an Incus project which holds the id of its
 /// deploy record. It tells the project Komodo created from one made
@@ -255,10 +256,7 @@ fn read_all(dir: &Path) -> anyhow::Result<Vec<DeployRecord>> {
 }
 
 fn records_dir() -> PathBuf {
-  periphery_config()
-    .root_directory
-    .join("incus")
-    .join("records")
+  config().root_directory.join("incus").join("records")
 }
 
 /// `name` is from [incus_project_name], so it is safe in a path.
@@ -296,7 +294,7 @@ fn write(dir: &Path, record: &DeployRecord) -> anyhow::Result<()> {
 #[cfg(test)]
 pub mod tests {
   use super::*;
-  use crate::test_dir::test_dir;
+  use crate::{incus::fake::FakeIncus, test_dir::test_dir};
 
   pub fn record(project: &str, marked: bool) -> DeployRecord {
     DeployRecord {
@@ -417,5 +415,16 @@ pub mod tests {
     assert_eq!(mode & 0o777, 0o600);
     std::fs::write(dir.join("broken.json"), "{").unwrap();
     read_all(&dir).unwrap_err();
+    // Not a directory: no "there are no records".
+    read_all(&dir.join("broken.json")).unwrap_err();
+  }
+
+  #[tokio::test]
+  async fn a_record_which_stays_is_an_error() {
+    let fake = FakeIncus::start("forget");
+    forget("app").unwrap();
+    let path = fake.path("root/incus/records/app.json");
+    std::fs::create_dir_all(&path).unwrap();
+    forget("app").unwrap_err();
   }
 }

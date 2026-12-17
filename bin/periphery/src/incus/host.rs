@@ -14,9 +14,10 @@ use komodo_client::entities::server::{
 use shell_escape::unix::escape;
 use tokio::sync::Mutex;
 
-use crate::config::periphery_config;
-
-use super::client::{IncusClient, IncusInstance, IncusServer};
+use super::{
+  client::{IncusClient, IncusInstance, IncusServer},
+  config,
+};
 
 /// The Incus project of the shared sidecars.
 const GLOBAL_PROJECT: &str = "incus-compose";
@@ -35,27 +36,14 @@ struct HostCheck {
   warnings: Vec<String>,
 }
 
+/// The last check, and when it was done.
+type LastCheck = Option<(Instant, HostCheck)>;
+
 /// Adds the runtime and what the host is missing for it.
 pub async fn add_information(info: &mut PeripheryInformation) {
-  static LAST: Mutex<Option<(Instant, HostCheck)>> =
-    Mutex::const_new(None);
-  let mut last = LAST.lock().await;
-  let check = match &*last {
-    Some((at, check)) if at.elapsed() < CHECK_VALID => check.clone(),
-    _ => {
-      let check = check_host().await;
-      let changed = last
-        .as_ref()
-        .is_none_or(|(_, last)| last.warnings != check.warnings);
-      if changed {
-        for warning in &check.warnings {
-          warn!("Incus host check | {warning}");
-        }
-      }
-      *last = Some((Instant::now(), check.clone()));
-      check
-    }
-  };
+  static LAST: Mutex<LastCheck> = Mutex::const_new(None);
+  let check =
+    recent_check(&mut *LAST.lock().await, Instant::now()).await;
   info.container_runtime = ContainerRuntime::Incus;
   // Not supported yet: the UI then doesn't offer them.
   info.container_terminals_disabled = true;
@@ -65,10 +53,38 @@ pub async fn add_information(info: &mut PeripheryInformation) {
   info.runtime_warnings = check.warnings;
 }
 
+async fn recent_check(
+  last: &mut LastCheck,
+  now: Instant,
+) -> HostCheck {
+  if let Some((at, check)) = last
+    && now.duration_since(*at) < CHECK_VALID
+  {
+    return check.clone();
+  }
+  let check = check_host().await;
+  for warning in new_warnings(last, &check) {
+    warn!("Incus host check | {warning}");
+  }
+  *last = Some((now, check.clone()));
+  check
+}
+
+/// What to log: nothing while the warnings stay the same.
+fn new_warnings<'a>(
+  last: &LastCheck,
+  check: &'a HostCheck,
+) -> &'a [String] {
+  match last {
+    Some((_, last)) if last.warnings == check.warnings => &[],
+    _ => &check.warnings,
+  }
+}
+
 async fn check_host() -> HostCheck {
   let mut check = HostCheck::default();
   match incus_compose_version().await {
-    Ok(version) => check.incus_compose_version = Some(version),
+    Ok(version) => check.incus_compose_version = version,
     Err(e) => check.warnings.push(format!("{e:#}")),
   }
   let incus = async {
@@ -87,10 +103,11 @@ async fn check_host() -> HostCheck {
       check.warnings.extend(host_warnings(
         &server,
         &sidecars,
-        &periphery_config().incus_sidecar_url,
-        &periphery_config().incus_helper_version,
+        &config().incus_sidecar_url,
+        &config().incus_helper_version,
       ));
-      check.incus_version = Some(server.environment.server_version);
+      check.incus_version = Some(server.environment.server_version)
+        .filter(|version| !version.is_empty());
     }
     Err(e) => check.warnings.push(format!("{e:#}")),
   }
@@ -99,8 +116,11 @@ async fn check_host() -> HostCheck {
 
 /// The version of incus-compose, once it is known to have what
 /// Periphery uses (which no release up to v1.4.2 has).
-pub async fn incus_compose_version() -> anyhow::Result<String> {
-  let binary = &periphery_config().incus_compose_path;
+///
+/// None when it prints no version: shown as unknown.
+pub async fn incus_compose_version() -> anyhow::Result<Option<String>>
+{
+  let binary = &config().incus_compose_path;
   let run = |args: &'static str| async move {
     let output = run_standard_command(
       &format!("{} {args}", escape(binary.into())),
@@ -122,12 +142,12 @@ pub async fn incus_compose_version() -> anyhow::Result<String> {
       version.trim()
     ));
   }
-  Ok(
-    version
-      .trim()
-      .trim_start_matches("incus-compose version ")
-      .to_string(),
-  )
+  let version = version.trim();
+  let version = version
+    .strip_prefix("incus-compose version")
+    .unwrap_or(version)
+    .trim();
+  Ok((!version.is_empty()).then(|| version.to_string()))
 }
 
 /// A published incus-compose helper image.
@@ -244,7 +264,10 @@ fn address_names_host(address: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-  use super::{super::client::IncusEnvironment, *};
+  use super::{
+    super::{client::IncusEnvironment, fake::FakeIncus},
+    *,
+  };
 
   fn warnings(
     version: &str,
@@ -284,6 +307,9 @@ mod tests {
       ),
       "{res}"
     );
+    let dns = sidecar("user.dns.scope", "global", "Stopped");
+    let res = warnings("7.7", ":8443", &[dns], url);
+    assert!(res.contains("DNS sidecar is stopped"), "{res}");
     let res = warnings("7.7", "[::]:8443", &[], "");
     assert!(res.contains("incus_sidecar_url"), "{res}");
     let res = warnings("7.7", "", &[], "");
@@ -296,6 +322,31 @@ mod tests {
     assert!(res.contains("health sidecar is stopped"), "{res}");
   }
 
+  #[tokio::test]
+  async fn a_check_is_used_for_a_while() {
+    let fake = FakeIncus::start("host-recent");
+    let start = Instant::now();
+    let mut last = None;
+    let first = recent_check(&mut last, start).await;
+    assert!(first.warnings.is_empty());
+
+    fake.set("broken-GET-server", "");
+    let almost = start + CHECK_VALID - Duration::from_secs(1);
+    assert!(recent_check(&mut last, almost).await.connected);
+    let after = start + CHECK_VALID;
+    let broken = recent_check(&mut last, after).await;
+    assert!(!broken.connected);
+
+    // The same warnings are logged once, others again.
+    assert!(new_warnings(&last, &broken).is_empty());
+    assert_eq!(new_warnings(&None, &broken).len(), 1);
+    let other = HostCheck {
+      warnings: vec![String::from("other")],
+      ..Default::default()
+    };
+    assert_eq!(new_warnings(&last, &other), ["other"]);
+  }
+
   #[test]
   fn incus_versions_compare() {
     for version in ["7.5", "7.7", "8.0", "7.0.2", "7.10", "dev"] {
@@ -303,6 +354,62 @@ mod tests {
     }
     for version in ["7.4", "7.0.1", "7.0", "6.23"] {
       assert!(!supported_version(version), "{version}");
+    }
+  }
+
+  #[tokio::test]
+  async fn a_host_is_checked() {
+    let fake = FakeIncus::start("host");
+    let check = check_host().await;
+    assert!(check.connected);
+    assert_eq!(check.incus_version.unwrap(), "7.7");
+    assert_eq!(check.incus_compose_version.unwrap(), "1.5.0");
+    assert!(check.warnings.is_empty(), "{:?}", check.warnings);
+
+    // Not told is unknown, not blank.
+    fake.set("version", "");
+    fake.set(
+      "server.json",
+      r#"{"config":{"core.https_address":"10.0.0.1:8443"},"environment":{"server_version":""}}"#,
+    );
+    let check = check_host().await;
+    assert!(check.connected);
+    assert!(check.incus_version.is_none());
+    assert!(check.incus_compose_version.is_none());
+
+    fake.set("version", "1.6.0\n");
+    assert_eq!(
+      incus_compose_version().await.unwrap().unwrap(),
+      "1.6.0"
+    );
+
+    // The sidecars are looked at.
+    fake.project(GLOBAL_PROJECT, None);
+    fake.instance(
+      GLOBAL_PROJECT,
+      "ic-healthd",
+      serde_json::json!({ "user.healthcheck.daemon": "true" }),
+    );
+    let check = check_host().await;
+    assert!(check.warnings.is_empty(), "{:?}", check.warnings);
+
+    // Each failure is told, and the rest still is checked.
+    fake.set("fail-version", "");
+    let check = check_host().await;
+    assert!(check.connected);
+    assert!(check.incus_compose_version.is_none());
+    assert_eq!(check.warnings.len(), 1);
+    assert!(check.warnings[0].contains("broken version"));
+    fake.unset("fail-version");
+    for broken in ["broken-GET-server", "broken-GET-instances"] {
+      fake.set(broken, "");
+      let check = check_host().await;
+      assert!(!check.connected);
+      assert!(check.incus_version.is_none());
+      assert!(check.incus_compose_version.is_some());
+      assert_eq!(check.warnings.len(), 1);
+      assert!(check.warnings[0].contains("it broke"));
+      fake.unset(broken);
     }
   }
 }

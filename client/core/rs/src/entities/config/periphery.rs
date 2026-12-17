@@ -739,6 +739,43 @@ mod tests {
 
   use super::*;
 
+  /// A config from before Incus is one for Docker, and the rest of
+  /// the Incus settings have a default. All are shown at startup.
+  #[test]
+  fn incus_settings_have_defaults() {
+    let config = serde_json::from_value::<PeripheryConfig>(
+      serde_json::json!({}),
+    )
+    .unwrap();
+    for config in [&config, &PeripheryConfig::default()] {
+      assert_eq!(config.container_runtime, ContainerRuntime::Docker);
+      assert_eq!(
+        config.incus_socket.to_str().unwrap(),
+        "/var/lib/incus/unix.socket"
+      );
+      assert_eq!(config.incus_compose_path, "incus-compose");
+      assert_eq!(config.incus_sidecar_url, "");
+      assert_eq!(config.incus_helper_version, "");
+    }
+    let shown = PeripheryConfig {
+      container_runtime: ContainerRuntime::Incus,
+      incus_socket: PathBuf::from("/run/incus"),
+      incus_compose_path: String::from("/opt/ic"),
+      incus_sidecar_url: String::from(
+        "https://user:hunter2@10.0.0.1:8443",
+      ),
+      incus_helper_version: String::from("1.4.2"),
+      ..Default::default()
+    }
+    .sanitized();
+    assert_eq!(shown.container_runtime, ContainerRuntime::Incus);
+    assert_eq!(shown.incus_socket.to_str().unwrap(), "/run/incus");
+    assert_eq!(shown.incus_compose_path, "/opt/ic");
+    assert!(shown.incus_sidecar_url.contains("10.0.0.1:8443"));
+    assert!(!shown.incus_sidecar_url.contains("hunter2"));
+    assert_eq!(shown.incus_helper_version, "1.4.2");
+  }
+
   /// A provider entry which doesn't parse fails the config (which
   /// mogh_config reports by path, without values): it was printed
   /// whole, tokens included, and skipped.

@@ -27,6 +27,23 @@ const EXPECTED_PATH: &str =
   concat!(env!("CARGO_MANIFEST_DIR"), "/src/alert/render_tests.txt");
 
 #[test]
+fn an_incus_server_is_not_called_docker() {
+  let text = render(&alert(
+    SeverityLevel::Critical,
+    AlertData::ServerDockerUnavailable {
+      runtime:
+        komodo_client::entities::server::ContainerRuntime::Incus,
+      id: s("server-id"),
+      name: s("web-1"),
+      region: None,
+      err: None,
+    },
+  ));
+  assert!(text.contains("Incus on "), "{text}");
+  assert!(!text.contains("Docker"), "{text}");
+}
+
+#[test]
 fn alert_text_is_unchanged() {
   let actual = render_cases();
   if std::env::var_os("UPDATE_ALERT_TEXT").is_some() {
@@ -270,7 +287,7 @@ fn cases() -> Vec<(&'static str, Alert)> {
       alert(
         OK,
         AlertData::ServerDockerUnavailable {
-runtime: Default::default(),
+          runtime: Default::default(),
           id: s("server-id"),
           name: s("web-1"),
           region: some("us-east-1"),
@@ -283,7 +300,7 @@ runtime: Default::default(),
       alert(
         CRITICAL,
         AlertData::ServerDockerUnavailable {
-runtime: Default::default(),
+          runtime: Default::default(),
           id: s("server-id"),
           name: s("web-1"),
           region: some("us-east-1"),
@@ -329,7 +346,7 @@ runtime: Default::default(),
       alert(
         CRITICAL,
         AlertData::ServerDockerUnavailable {
-runtime: Default::default(),
+          runtime: Default::default(),
           id: s("server-id"),
           name: s("web-1"),
           region: None,

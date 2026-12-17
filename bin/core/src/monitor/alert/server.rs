@@ -836,6 +836,42 @@ mod tests {
     }
   }
 
+  /// The alert is about the runtime of the Server.
+  #[test]
+  fn the_alert_names_the_runtime() {
+    use komodo_client::entities::server::{
+      ContainerRuntime, PeripheryInformation,
+    };
+    let server = server(true);
+    for (told, expected) in [
+      (Some(ContainerRuntime::Incus), ContainerRuntime::Incus),
+      (Some(ContainerRuntime::Docker), ContainerRuntime::Docker),
+      // An older Periphery only knows Docker.
+      (None, ContainerRuntime::Docker),
+    ] {
+      let buffer = AlertBuffer::new();
+      let mut status = docker_down();
+      status.periphery_info =
+        told.map(|container_runtime| PeripheryInformation {
+          container_runtime,
+          ..Default::default()
+        });
+      let step = || {
+        docker_alert_step(TS, &server, &status, None, false, &buffer)
+      };
+      step();
+      let DockerAlertStep::Open(alert) = step() else {
+        panic!("expected the alert to open");
+      };
+      let AlertData::ServerDockerUnavailable { runtime, .. } =
+        alert.data
+      else {
+        panic!("expected ServerDockerUnavailable");
+      };
+      assert_eq!(runtime, expected);
+    }
+  }
+
   /// K-B-6: a reached Server without Docker lists opens the alert
   /// once that held over the buffer (two ticks), not at the first: a
   /// dockerd restart between two ticks never alerts. The alert

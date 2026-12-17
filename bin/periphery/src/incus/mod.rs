@@ -6,7 +6,9 @@
 //! - Only projects with a deploy record of this Periphery are read
 //!   or changed ([record]).
 
-use komodo_client::entities::server::ContainerRuntime;
+use komodo_client::entities::{
+  config::periphery::PeripheryConfig, server::ContainerRuntime,
+};
 
 use crate::{
   api::{PeripheryRequest, PeripheryRequestVariant},
@@ -18,11 +20,24 @@ pub mod host;
 pub mod lists;
 
 mod client;
+#[cfg(test)]
+mod fake;
+#[cfg(test)]
+mod flow_tests;
 mod record;
+
+/// Periphery's config, or the one a test set ([fake::FakeIncus]).
+fn config() -> &'static PeripheryConfig {
+  #[cfg(test)]
+  if let Some(config) = fake::config() {
+    return config;
+  }
+  periphery_config()
+}
 
 /// Whether this Periphery manages Incus rather than Docker.
 pub fn enabled() -> bool {
-  periphery_config().container_runtime == ContainerRuntime::Incus
+  config().container_runtime == ContainerRuntime::Incus
 }
 
 /// Refuses the requests which would reach for Docker. Checked for
@@ -137,6 +152,33 @@ mod tests {
     ] {
       let e = check_supported_by_incus(request).unwrap_err();
       assert!(e.to_string().contains("Incus Server"), "{e}");
+    }
+  }
+
+  #[test]
+  fn a_refusal_says_what_is_missing() {
+    use PeripheryRequestVariant::*;
+    for (request, reason) in [
+      (GetComposeLog, "Container logs are not supported yet"),
+      (GetComposeLogSearch, "Container logs are not supported yet"),
+      (GetContainerLog, "Container logs are not supported yet"),
+      (
+        GetContainerLogSearch,
+        "Container logs are not supported yet",
+      ),
+      (
+        CreateContainerExecTerminal,
+        "Container terminals are not supported yet",
+      ),
+      (
+        GetLatestImageDigest,
+        "Image update checks are not supported yet",
+      ),
+      (RunContainer, "Use a Stack with one service"),
+      (StopContainer, "StopContainer is not supported"),
+    ] {
+      let e = check_supported_by_incus(request).unwrap_err();
+      assert!(e.to_string().contains(reason), "{e}");
     }
   }
 }

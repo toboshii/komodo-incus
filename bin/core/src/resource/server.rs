@@ -145,8 +145,7 @@ impl super::KomodoResource for Server {
         terminals_disabled,
         container_terminals_disabled,
         container_runtime: periphery_info
-          .map(|info| info.container_runtime)
-          .unwrap_or_default(),
+          .map(|info| info.container_runtime),
       },
     }
   }
@@ -1188,9 +1187,46 @@ pub async fn promote_pending_public_key(
 
 #[cfg(test)]
 mod tests {
-  use std::sync::Mutex;
+  use std::sync::{Arc, Mutex};
+
+  use komodo_client::entities::server::{
+    ContainerRuntime, PeripheryInformation,
+  };
 
   use super::*;
+  use crate::{resource::KomodoResource, state::CachedServerStatus};
+
+  /// Not Docker until Periphery tells it is.
+  #[tokio::test]
+  async fn the_runtime_is_the_one_periphery_tells() {
+    let runtime = |info: Option<PeripheryInformation>| async {
+      let id = String::from("runtime-test-server");
+      server_status_cache()
+        .insert(
+          id.clone(),
+          Arc::new(CachedServerStatus {
+            id: id.clone(),
+            periphery_info: info,
+            ..Default::default()
+          }),
+        )
+        .await;
+      let item = Server::to_list_item(Server {
+        id,
+        ..Default::default()
+      })
+      .await;
+      item.info.container_runtime
+    };
+    assert_eq!(runtime(None).await, None);
+    for told in [ContainerRuntime::Docker, ContainerRuntime::Incus] {
+      let info = PeripheryInformation {
+        container_runtime: told,
+        ..Default::default()
+      };
+      assert_eq!(runtime(Some(info)).await, Some(told));
+    }
+  }
 
   /// The fingerprint of a post-quantum key (of no real one: 32
   /// times `byte`).

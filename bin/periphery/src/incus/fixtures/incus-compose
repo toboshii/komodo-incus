@@ -1,0 +1,74 @@
+#!/bin/sh
+# The incus-compose of the tests, see ../fake.rs. Works on the files
+# next to the path it is run by.
+dir=$(dirname "$0")
+project=
+files=
+while [ $# -gt 0 ]; do
+  case $1 in
+    -p) project=$2; shift 2 ;;
+    -P) shift 2 ;;
+    -f | --env-file) files="$files $2"; shift 2 ;;
+    *) break ;;
+  esac
+done
+cmd=$1
+shift
+
+[ -e "$dir/fail-$cmd" ] && { echo "broken $cmd" >&2; exit 1; }
+case "$cmd $1" in
+  "version ") cat "$dir/version"; exit ;;
+  "up --help") cat "$dir/up-help"; exit ;;
+esac
+
+[ -e "$dir/broken-$cmd" ] && { echo "broken $cmd" >&2; exit 1; }
+
+echo "$project: $cmd${*:+ $*}" >> "$dir/calls"
+echo "$files" > "$dir/files"
+env | grep '^INCUS_' | sort > "$dir/env"
+
+name=$(echo "$project" | tr _ -)
+instances="$dir/instances/$name"
+create_project() {
+  mkdir -p "$instances"
+  [ -e "$dir/projects/$name" ] ||
+    echo "{\"name\":\"$name\",\"description\":\"\",\"config\":{\"user.keep\":\"me\"}}" > "$dir/projects/$name"
+}
+
+# Everything after `--`.
+services=
+while [ $# -gt 0 ]; do
+  [ "$1" = -- ] && { shift; services=$*; break; }
+  shift
+done
+chosen=${services:-$(cat "$dir/services")}
+
+case $cmd in
+  config) cat "$dir/config" ;;
+  build | pull) create_project ;;
+  up)
+    create_project
+    for s in $chosen; do
+      echo "{\"name\":\"$s-1\",\"project\":\"$name\",\"status\":\"Running\",\"status_code\":103,\"config\":{\"user.label.incus-compose.service\":\"$s\"}}" > "$instances/$s-1"
+      if [ -e "$dir/hang-up" ]; then touch "$dir/hanging"; exec sleep 30; fi
+    done
+    ;;
+  stop | down)
+    # Exits 0 also when it couldn't, as the real one.
+    for i in "$instances"/*; do
+      [ -e "$i" ] || continue
+      n=$(basename "$i")
+      grep -q incus-compose.temp "$i" && continue
+      [ -e "$dir/protected-$n" ] && continue
+      if [ -n "$services" ]; then
+        case " $services " in *" ${n%-1} "*) ;; *) continue ;; esac
+      fi
+      if [ "$cmd" = down ]; then
+        rm "$i"
+      else
+        sed 's/"Running"/"Stopped"/; s/103/102/' "$i" > "$dir/tmp"
+        cat "$dir/tmp" > "$i"
+      fi
+    done
+    ;;
+esac

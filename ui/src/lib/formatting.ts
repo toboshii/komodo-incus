@@ -28,6 +28,10 @@ export function fmtContainerState(
   if (isContainerUnhealthy(state, health)) {
     return `${state} (unhealthy)`;
   }
+  // Told, but not a state known here: not shown as blank.
+  if (state === Types.ContainerStateStatusEnum.Empty) {
+    return "unknown";
+  }
   return state;
 }
 
