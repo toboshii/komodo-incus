@@ -285,6 +285,7 @@ mod tests {
       environment: IncusEnvironment {
         server_version: version.to_string(),
       },
+      ..Default::default()
     };
     host_warnings(&server, sidecars, url, "1.4.2").join("\n")
   }

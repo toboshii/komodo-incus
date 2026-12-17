@@ -2,7 +2,9 @@ import ContainersSection from "@/components/docker/containers-section";
 import DockerLabelsSection from "@/components/docker/labels-section";
 import InspectSection from "@/components/inspect-section";
 import { useExecute, usePermissions, useRead, useSetTitle } from "@/lib/hooks";
+import { allowImageDelete } from "@/lib/server-runtime";
 import { useServer } from "@/resources/server";
+import { useIsIncusServer } from "@/resources/server/runtime";
 import ResourceSubPage from "@/resources/sub-page";
 import { ICONS } from "@/lib/icons";
 import { ConfirmButton, fmtDateWithMinutes, fmtSizeBytes } from "mogh_ui";
@@ -39,6 +41,8 @@ function ImageInner({
 }) {
   const [showHistory, setShowHistory] = useState(false);
   const server = useServer(serverId);
+  const incus = useIsIncusServer(serverId);
+  const canDelete = allowImageDelete(incus);
   useSetTitle(`${server?.name} | Image | ${imageName}`);
   const nav = useNavigate();
 
@@ -131,6 +135,7 @@ function ImageInner({
             )
           }
           executions={
+            canDelete &&
             unused && (
               <ConfirmButton
                 variant="filled"

@@ -80,13 +80,20 @@ async fn a_deploy_makes_the_project_komodos() {
   );
 
   let record = fake.record("my-app").unwrap();
-  assert!(record.marked);
   assert_eq!(record.project, "my_app");
   assert_eq!(record.incus_compose_version.unwrap(), "1.5.0");
-  // The project is created with the deploy record mark.
+  // The project is created with incus-compose's description,
+  // features.profiles and Komodo's deploy record mark.
+  assert_eq!(
+    fake.project_json("my-app")["description"],
+    json!("incus-compose: my_app")
+  );
   assert_eq!(
     fake.project_config("my-app"),
-    json!({ "user.komodo.record": record.id })
+    json!({
+      "features.profiles": "true",
+      "user.komodo.record": record.id,
+    })
   );
 
   let images = res
@@ -213,7 +220,7 @@ async fn a_deploy_stops_at_the_step_which_fails() {
     fake.unset(&marker);
   }
   // The project of the failed deploy isn't refused.
-  assert!(fake.record("app").unwrap().marked);
+  assert!(fake.record("app").is_some());
   ok(&deploy(&fake, stack.clone(), &[]).await);
   assert_eq!(fake.calls(), ran);
 
@@ -302,7 +309,7 @@ async fn a_project_which_cant_be_created_is_told() {
     fake.unset(marker);
   }
   ok(&deploy(&fake, fake.stack("app"), &[]).await);
-  assert!(fake.record("app").unwrap().marked);
+  assert!(fake.record("app").is_some());
 }
 
 #[tokio::test]
@@ -460,7 +467,7 @@ async fn a_cancelled_deploy_says_what_it_left() {
   let res = res.unwrap();
   assert!(!res.deployed);
   failed(&res.logs, "Compose Up", "Deploy again to bring it up");
-  assert!(fake.record("app").unwrap().marked);
+  assert!(fake.record("app").is_some());
   fake.unset("hang-up");
   ok(&deploy(&fake, stack.clone(), &[]).await);
   // Only a cancel is told as one.
@@ -502,7 +509,6 @@ async fn a_pull_makes_the_project_komodos() {
   assert!(res.logs.iter().all(|log| log.success), "{:#?}", res.logs);
   assert_eq!(fake.calls(), ["app: pull --ignore-buildable"]);
   let record = fake.record("app").unwrap();
-  assert!(record.marked);
   assert_eq!(
     fake.project_config("app")["user.komodo.record"],
     json!(record.id)
@@ -783,7 +789,7 @@ async fn unmarked_record_never_claims_a_hand_made_project() {
   // Simulate an unmarked record left on disk (e.g. after a crash/restart).
   let records_dir = fake.path("root/incus/records");
   std::fs::create_dir_all(&records_dir).unwrap();
-  let mut rec = super::record::tests::record("app", false);
+  let mut rec = super::record::tests::record("app");
   rec.files.directory = fake.path("app").display().to_string();
   rec.files.files =
     vec![fake.path("app/compose.yaml").display().to_string()];
@@ -855,7 +861,15 @@ async fn r05_rename_underscore_to_dash_explains_what_to_do() {
   failed(
     &res.logs,
     "Check Incus Project",
-    "incus project delete my-app",
+    "incus project delete --force my-app",
+  );
+  assert!(
+    res
+      .logs
+      .last()
+      .unwrap()
+      .stderr
+      .contains("deletes all remaining volumes")
   );
   assert!(run("my_app", "down").await.success);
   let res = deploy(&fake, stack, &[]).await;
@@ -886,29 +900,31 @@ async fn r06_oneoff_left_after_down() {
 async fn r07_network_left_after_down() {
   let fake = FakeIncus::start("r07");
   ok(&deploy(&fake, fake.stack("app"), &[]).await);
-  // Host/unrelated networks are ignored; this project's managed
-  // network fails full destroy and is named.
+  // Real incus-compose networks have no user.incus-compose.managed key;
+  // only managed: true and description "incus-compose: <project>:<net>".
   fake.set(
     "networks.json",
     &json!([
-      { "name": "lo", "managed": false, "project": "default", "config": {} },
-      { "name": "incusbr0", "managed": true, "project": "default", "config": {} },
+      { "name": "lo", "managed": false, "project": "default", "description": "", "config": {} },
+      { "name": "incusbr0", "managed": true, "project": "default", "description": "", "config": {} },
       {
         "name": "other-default",
         "managed": true,
         "project": "default",
+        "description": "incus-compose: other:default",
         "config": {
-          "user.incus-compose.managed": "true",
-          "user.label.incus-compose.project": "other"
+          "ipv4.address": "10.1.1.1/24",
+          "ipv4.nat": "true"
         }
       },
       {
         "name": "app-default",
         "managed": true,
         "project": "default",
+        "description": "incus-compose: app:default",
         "config": {
-          "user.incus-compose.managed": "true",
-          "user.label.incus-compose.project": "app"
+          "ipv4.address": "10.1.2.1/24",
+          "ipv4.nat": "true"
         }
       }
     ])
@@ -921,16 +937,306 @@ async fn r07_network_left_after_down() {
     "these networks are still there: app-default",
   );
 
+  // A failed network list must fail the destroy, never count as "none left".
+  fake.set("broken-GET-networks", "");
+  let log = run("app", "down").await;
+  failed(&[log], "Compose Command", "Failed to check the result");
+  fake.unset("broken-GET-networks");
+
   // Once the project's network is gone, full destroy succeeds even
   // with host/other networks present.
   fake.set(
     "networks.json",
     &json!([
-      { "name": "lo", "managed": false, "project": "default", "config": {} },
-      { "name": "incusbr0", "managed": true, "project": "default", "config": {} }
+      { "name": "lo", "managed": false, "project": "default", "description": "", "config": {} },
+      { "name": "incusbr0", "managed": true, "project": "default", "description": "", "config": {} },
+      {
+        "name": "other-default",
+        "managed": true,
+        "project": "default",
+        "description": "incus-compose: other:default",
+        "config": { "ipv4.address": "10.1.1.1/24", "ipv4.nat": "true" }
+      }
     ])
     .to_string(),
   );
   let log = run("app", "down").await;
   assert!(log.success, "{log:#?}");
+}
+
+#[tokio::test]
+async fn r03_delete_wait_404_checks_instance_list() {
+  let fake = FakeIncus::start("r03-wait-404");
+  ok(&deploy(&fake, fake.stack("app"), &[]).await);
+  fake.instance(
+    "app",
+    "ic-seed",
+    json!({ "user.incus-compose.temp": "true" }),
+  );
+  // Wait returns 404 while the instance is still present: must fail.
+  fake.set("wait-404-ic-seed", "");
+  let log = run("app", "down").await;
+  assert_eq!(fake.instances("app"), ["ic-seed Running"]);
+  failed(
+    &[log],
+    "Compose Command",
+    "Incus delete operation ended, but instance is still present",
+  );
+  fake.unset("wait-404-ic-seed");
+
+  // Wait returns 404 and the instance is gone: counts as done.
+  fake.set("wait-404-gone-ic-seed", "");
+  let log = run("app", "down").await;
+  assert!(log.success, "{log:#?}");
+  assert!(fake.instances("app").is_empty());
+}
+
+#[tokio::test]
+async fn h1a_created_project_matches_incus_compose_config() {
+  let fake = FakeIncus::start("h1a-config");
+  let stack_with_compose = |project: &str, yaml: &str| {
+    let stack = fake.stack(project);
+    fake.set("app/compose.yaml", yaml);
+    stack
+  };
+  let stack = stack_with_compose(
+    "my_app",
+    r#"
+services: {}
+x-incus:
+  features.images: false
+  features.profiles: false
+  limits.memory: 2GiB
+  user.komodo.record: attacker
+"#,
+  );
+  ok(&deploy(&fake, stack, &[]).await);
+  let record = fake.record("my-app").unwrap();
+  let project = fake.project_json("my-app");
+  assert_eq!(project["description"], json!("incus-compose: my_app"));
+  assert_eq!(
+    project["config"],
+    json!({
+      "features.images": "false",
+      "features.profiles": "false",
+      "limits.memory": "2GiB",
+      // x-incus cannot overwrite Komodo's ownership mark.
+      "user.komodo.record": record.id,
+    })
+  );
+
+  // Automatic compose.incus.yaml override merges on top of compose.yaml.
+  let stack = stack_with_compose(
+    "override_app",
+    "services: {}\nx-incus:\n  features.images: false\n  limits.memory: 1GiB\n",
+  );
+  fake.set(
+    "app/compose.incus.yaml",
+    "x-incus:\n  limits.memory: 4GiB\n",
+  );
+  ok(&deploy(&fake, stack, &[]).await);
+  assert_eq!(
+    fake.project_config("override-app")["features.images"],
+    json!("false")
+  );
+  assert_eq!(
+    fake.project_config("override-app")["limits.memory"],
+    json!("4GiB")
+  );
+  fake.unset("app/compose.incus.yaml");
+
+  // OVN auto-detection on an Incus 7.5+ server sets features.networks=true.
+  fake.set(
+    "server.json",
+    r#"{"api_extensions":["gpu_physical_clique"],"config":{"core.https_address":"10.0.0.1:8443"},"environment":{"server_version":"7.7"}}"#,
+  );
+  fake.set(
+    "networks.json",
+    r#"[{"name":"ovn0","managed":true,"project":"default","type":"ovn","status":"Created","config":{}}]"#,
+  );
+  ok(&deploy(&fake, fake.stack("ovn_auto"), &[]).await);
+  assert_eq!(
+    fake.project_config("ovn-auto")["features.networks"],
+    json!("true")
+  );
+
+  // Explicit bridge driver leaves features.networks unset even on OVN.
+  let stack = stack_with_compose(
+    "ovn_bridge",
+    "services: {}\nx-incus-compose:\n  network:\n    driver: bridge\n",
+  );
+  ok(&deploy(&fake, stack, &[]).await);
+  assert!(
+    fake
+      .project_config("ovn-bridge")
+      .get("features.networks")
+      .is_none()
+  );
+
+  // Explicit ovn driver on a server without OVN (even with Created bridge
+  // networks and ovn-supported, without br-int on non-IncusOS) fails closed.
+  fake.set(
+    "networks.json",
+    r#"[{"name":"incusbr0","managed":true,"project":"default","type":"bridge","status":"Created","config":{}}]"#,
+  );
+  fake.set("ovn-supported", "");
+  let ovn_yaml =
+    "services: {}\nx-incus-compose:\n  network-driver: ovn\n";
+  let res =
+    deploy(&fake, stack_with_compose("ovn_missing", ovn_yaml), &[])
+      .await;
+  assert!(!res.deployed);
+  failed(&res.logs, "Write Deploy Record", "does not support OVN");
+  assert!(!fake.path("projects/ovn-missing").exists());
+  assert!(fake.record("ovn-missing").is_none());
+
+  // On IncusOS, br-int is not required so the fallback OVN probe runs.
+  fake.set("incus-os", "");
+  ok(
+    &deploy(&fake, stack_with_compose("ovn_incusos", ovn_yaml), &[])
+      .await,
+  );
+  assert_eq!(
+    fake.project_config("ovn-incusos")["features.networks"],
+    json!("true")
+  );
+  fake.unset("incus-os");
+
+  // Fallback OVN probe succeeds on non-IncusOS when br-int exists,
+  // even if network.ovn.integration_bridge is configured as empty string.
+  fake.set(
+    "server.json",
+    r#"{"api_extensions":["gpu_physical_clique"],"config":{"core.https_address":"10.0.0.1:8443","network.ovn.integration_bridge":""},"environment":{"server_version":"7.7"}}"#,
+  );
+  fake.set(
+    "networks.json",
+    r#"[{"name":"br-int","managed":false,"project":"default","type":"bridge","status":"Created","config":{}}]"#,
+  );
+  ok(
+    &deploy(&fake, stack_with_compose("ovn_probe", ovn_yaml), &[])
+      .await,
+  );
+  assert_eq!(
+    fake.project_config("ovn-probe")["features.networks"],
+    json!("true")
+  );
+
+  // Without the Incus 7.5 extension, OVN is forced to bridge even if
+  // an OVN network exists.
+  fake.set(
+    "server.json",
+    r#"{"api_extensions":[],"config":{"core.https_address":"10.0.0.1:8443"},"environment":{"server_version":"7.4"}}"#,
+  );
+  fake.set(
+    "networks.json",
+    r#"[{"name":"ovn0","managed":true,"project":"default","type":"ovn","status":"Created","config":{}}]"#,
+  );
+  ok(
+    &deploy(
+      &fake,
+      stack_with_compose("ovn_old_incus", ovn_yaml),
+      &[],
+    )
+    .await,
+  );
+  assert!(
+    fake
+      .project_config("ovn-old-incus")
+      .get("features.networks")
+      .is_none()
+  );
+
+  // Pull also applies x-incus config when creating a new project.
+  let stack = stack_with_compose(
+    "pull_cfg",
+    "services: {}\nx-incus:\n  features.images: false\n",
+  );
+  let res = pull(fake.pull(stack), &args()).await.unwrap();
+  assert!(res.logs.iter().all(|log| log.success), "{:#?}", res.logs);
+  assert_eq!(
+    fake.project_json("pull-cfg")["description"],
+    json!("incus-compose: pull_cfg")
+  );
+  assert_eq!(
+    fake.project_config("pull-cfg")["features.images"],
+    json!("false")
+  );
+}
+
+#[tokio::test]
+async fn h1b_two_first_deploys_of_same_incus_name_do_not_lock_out_winner()
+ {
+  let fake = FakeIncus::start("h1b-race");
+  let client = super::client::IncusClient::new().unwrap();
+  // Both see Missing before either calls begin_deploy.
+  assert!(matches!(
+    super::record::ownership(&client, "my_app").await.unwrap(),
+    super::record::Ownership::Missing
+  ));
+  assert!(matches!(
+    super::record::ownership(&client, "my-app").await.unwrap(),
+    super::record::Ownership::Missing
+  ));
+  let files = super::record::ComposeFiles {
+    directory: fake.path("app").display().to_string(),
+    files: vec![fake.path("app/compose.yaml").display().to_string()],
+    env_files: Vec::new(),
+  };
+  let opts = super::record::ProjectCreateOptions::default();
+  let winner = super::record::begin_deploy(
+    &client,
+    "my_app",
+    files.clone(),
+    None,
+    &opts,
+  )
+  .await
+  .unwrap();
+  let loser_err = super::record::begin_deploy(
+    &client, "my-app", files, None, &opts,
+  )
+  .await
+  .unwrap_err();
+  assert!(
+    loser_err
+      .to_string()
+      .contains("already held by compose project 'my_app'"),
+    "{loser_err}"
+  );
+  // Winner's record was neither overwritten nor removed.
+  let stored = fake.record("my-app").unwrap();
+  assert_eq!(stored.id, winner.id);
+  assert_eq!(stored.project, "my_app");
+  // Winner can still deploy cleanly.
+  ok(&deploy(&fake, fake.stack("my_app"), &[]).await);
+}
+
+#[tokio::test]
+async fn h1c_create_error_after_project_created_still_recovers() {
+  let fake = FakeIncus::start("h1c-recover");
+  // Fake writes the marked project and then returns 500 (simulating
+  // a timeout or error after Incus created the project).
+  fake.set("fail-after-create-POST-projects", "");
+  let res = deploy(&fake, fake.stack("app"), &[]).await;
+  assert!(!res.deployed);
+  failed(&res.logs, "Write Deploy Record", "Failed to create");
+  // The record is kept because the project exists and is ours.
+  assert!(fake.record("app").is_some());
+  fake.unset("fail-after-create-POST-projects");
+
+  // Next deploy recovers cleanly and succeeds.
+  ok(&deploy(&fake, fake.stack("app"), &[]).await);
+  assert_eq!(
+    fake.instances("app"),
+    ["db-1 Running", "web-1 Running"]
+  );
+
+  // If POST fails because an unmarked project appeared externally,
+  // our record is removed so no stale record stays on disk.
+  fake.set("race-foreign-POST-projects", "");
+  let res = deploy(&fake, fake.stack("foreign_race"), &[]).await;
+  assert!(!res.deployed);
+  failed(&res.logs, "Write Deploy Record", "Failed to create");
+  assert!(fake.record("foreign-race").is_none());
+  fake.unset("race-foreign-POST-projects");
 }

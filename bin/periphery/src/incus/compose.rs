@@ -1,6 +1,9 @@
 //! Deploys and changes Stacks with the `incus-compose` CLI.
 
-use std::path::{Path, PathBuf};
+use std::{
+  collections::HashMap,
+  path::{Path, PathBuf},
+};
 
 use anyhow::{Context, anyhow};
 use command::{
@@ -35,7 +38,9 @@ use super::{
     is_helper, is_project_network, is_sidecar, is_temporary,
     service_of,
   },
-  record::{self, ComposeFiles, DeployRecord, Ownership},
+  record::{
+    self, ComposeFiles, DeployRecord, Ownership, ProjectCreateOptions,
+  },
 };
 
 const CANCELLED_NOTE: &str = "The deploy was cancelled while Incus was changing the Stack. Its containers can be running, stopped or gone, depending on the moment. Deploy again to bring it up.";
@@ -191,6 +196,14 @@ pub async fn up(
     }
   }
 
+  let create_options = match load_project_create_options(&files) {
+    Ok(options) => options,
+    Err(e) => {
+      res.logs.push(error_log("Parse Compose Services", e));
+      return Ok(res);
+    }
+  };
+
   // Parse extra args before writing the deploy record or creating
   // the Incus project.
   let build_extra_args = if stack.config.run_build {
@@ -223,9 +236,9 @@ pub async fn up(
   let record = match record::begin_deploy(
     &client,
     &project,
-    ownership,
     files.clone(),
     version,
+    &create_options,
   )
   .await
   {
@@ -380,13 +393,18 @@ pub async fn pull(
     )?;
     let version = incus_compose_version().await?;
     let ownership = record::ownership(&client, &project).await?;
+    let create_options = if matches!(ownership, Ownership::Missing) {
+      load_project_create_options(&files)?
+    } else {
+      ProjectCreateOptions::default()
+    };
     // `pull` uses the Incus project, to put the images in.
     let _record = record::begin_deploy(
       &client,
       &project,
-      ownership,
       files.clone(),
       version,
+      &create_options,
     )
     .await?;
     let run = Run {
@@ -404,6 +422,88 @@ pub async fn pull(
   }
 
   Ok(res)
+}
+
+/// Loads and merges top-level `x-incus` project config and
+/// `x-incus-compose` network driver from the compose files and any
+/// automatic `*.incus.*` override files, in the same order as
+/// incus-compose (`cmd/incus-compose/main.go`).
+///
+/// `incus-compose config` omits top-level `x-incus`/`x-incus-compose`
+/// extensions from its rendered output, so we read the files directly.
+fn load_project_create_options(
+  files: &ComposeFiles,
+) -> anyhow::Result<ProjectCreateOptions> {
+  let overrides = incus_override_files(files);
+  let mut merged = ProjectCreateOptions::default();
+  for path in files.files.iter().chain(&overrides) {
+    let contents =
+      std::fs::read_to_string(path).with_context(|| {
+        format!("Failed to read compose file {path:?}")
+      })?;
+    let parsed = parse_project_create_options(&contents)
+      .with_context(|| format!("In compose file {path:?}"))?;
+    merged.x_incus.extend(parsed.x_incus);
+    if parsed.network_driver.is_some() {
+      merged.network_driver = parsed.network_driver;
+    }
+  }
+  Ok(merged)
+}
+
+/// Extracts the top-level `x-incus` project config and
+/// `x-incus-compose` network driver from a compose YAML file,
+/// matching incus-compose's `project.Load`.
+fn parse_project_create_options(
+  raw_config: &str,
+) -> anyhow::Result<ProjectCreateOptions> {
+  #[derive(serde::Deserialize, Default)]
+  struct ComposeExtensions {
+    #[serde(default, rename = "x-incus")]
+    x_incus: HashMap<String, serde_yaml_ng::Value>,
+    #[serde(default, rename = "x-incus-compose")]
+    x_incus_compose: Option<XIncusCompose>,
+  }
+  #[derive(serde::Deserialize, Default)]
+  struct XIncusCompose {
+    #[serde(default)]
+    network: Option<XIncusComposeNetwork>,
+    #[serde(default, rename = "network-driver")]
+    network_driver: Option<String>,
+  }
+  #[derive(serde::Deserialize, Default)]
+  struct XIncusComposeNetwork {
+    #[serde(default)]
+    driver: Option<String>,
+  }
+
+  let ext = serde_yaml_ng::from_str::<ComposeExtensions>(raw_config)
+    .context("Failed to parse Incus compose extensions")?;
+  let mut x_incus = HashMap::with_capacity(ext.x_incus.len());
+  for (key, value) in ext.x_incus {
+    let string_value = match value {
+      serde_yaml_ng::Value::String(s) => s,
+      serde_yaml_ng::Value::Bool(b) => b.to_string(),
+      serde_yaml_ng::Value::Number(n) => n.to_string(),
+      serde_yaml_ng::Value::Null => String::new(),
+      other => {
+        return Err(anyhow!(
+          "Invalid x-incus project config value for {key:?}: expected scalar, got {other:?}"
+        ));
+      }
+    };
+    x_incus.insert(key, string_value);
+  }
+  let network_driver = ext.x_incus_compose.and_then(|ic| {
+    ic.network
+      .and_then(|n| n.driver)
+      .filter(|d| !d.is_empty())
+      .or_else(|| ic.network_driver.filter(|d| !d.is_empty()))
+  });
+  Ok(ProjectCreateOptions {
+    x_incus,
+    network_driver,
+  })
 }
 
 /// What a Stack sets which isn't supported on Incus yet. Ignoring it
@@ -758,13 +858,7 @@ async fn remaining_networks(
     .networks(&record.incus_project)
     .await?
     .into_iter()
-    .filter(|network| {
-      is_project_network(
-        network,
-        &record.project,
-        &record.incus_project,
-      )
-    })
+    .filter(|network| is_project_network(network, &record.project))
     .map(|network| network.name)
     .collect::<Vec<_>>();
   names.sort();

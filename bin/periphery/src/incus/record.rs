@@ -6,7 +6,11 @@
 //! command. So Periphery writes a record at each deploy, and touches
 //! no project without one.
 
-use std::path::{Path, PathBuf};
+use std::{
+  collections::HashMap,
+  path::{Path, PathBuf},
+  sync::{Arc, LazyLock, Mutex},
+};
 
 use anyhow::{Context, anyhow};
 use serde::{Deserialize, Serialize};
@@ -57,13 +61,20 @@ pub struct DeployRecord {
   pub project: String,
   /// The Incus project, see [incus_project_name].
   pub incus_project: String,
-  /// Whether the Incus project was marked with the id. Not yet when
-  /// the first deploy stopped before that.
-  pub marked: bool,
   #[serde(flatten)]
   pub files: ComposeFiles,
   pub incus_compose_version: Option<String>,
   pub deployed_at: i64,
+}
+
+/// Compose-file options incus-compose applies when creating a new
+/// Incus project (`EnsureProject` / `createProject`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ProjectCreateOptions {
+  /// Top-level `x-incus` project config from the merged compose YAML.
+  pub x_incus: HashMap<String, String>,
+  /// Network driver from `x-incus-compose` (`auto`, `bridge`, or `ovn`).
+  pub network_driver: Option<String>,
 }
 
 impl DeployRecord {
@@ -143,7 +154,7 @@ fn decide(
         Ok(Ownership::Own(record))
       } else {
         Err(anyhow!(
-          "The Incus project '{name}' is already held by compose project '{}'. If two Stacks share this name, set another project name on one of them. If you renamed '{}' to '{project}', destroy it and delete the old Incus project '{name}' yourself (incus project delete {name}) first.",
+          "The Incus project '{name}' is already held by compose project '{}'. If two Stacks share this name, set another project name on one of them. If you renamed '{}' to '{project}', destroy it first, then remove the old Incus project '{name}' yourself with `incus project delete --force {name}` (WARNING: `--force` deletes all remaining volumes, their data, and cached images in '{name}').",
           record.project,
           record.project
         ))
@@ -159,6 +170,71 @@ fn decide(
   }
 }
 
+/// Serializes deploy-record writes and project creation per record
+/// file path so two concurrent first deploys of the same Incus
+/// project name cannot race and overwrite or remove the winner's
+/// record.
+fn project_lock(path: &Path) -> Arc<tokio::sync::Mutex<()>> {
+  static LOCKS: LazyLock<
+    Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
+  > = LazyLock::new(|| Mutex::new(HashMap::new()));
+  LOCKS
+    .lock()
+    .unwrap_or_else(|e| e.into_inner())
+    .entry(path.to_path_buf())
+    .or_default()
+    .clone()
+}
+
+/// Builds the Incus project config that incus-compose would pass to
+/// `CreateProject`, plus Komodo's ownership mark.
+async fn build_project_config(
+  client: &IncusClient,
+  record_id: &str,
+  options: &ProjectCreateOptions,
+) -> anyhow::Result<HashMap<String, String>> {
+  let mut config = HashMap::from([(
+    String::from("features.profiles"),
+    String::from("true"),
+  )]);
+  for (key, value) in &options.x_incus {
+    config.insert(key.clone(), value.clone());
+  }
+  if !config.contains_key("features.networks") {
+    let driver = options
+      .network_driver
+      .as_deref()
+      .filter(|d| !d.is_empty())
+      .unwrap_or("auto");
+    match driver {
+      "bridge" => {}
+      "ovn" | "auto" => {
+        let server = client.server().await?;
+        if server.has_incus_75() {
+          if client.probe_ovn(&server).await {
+            config.insert(
+              String::from("features.networks"),
+              String::from("true"),
+            );
+          } else if driver == "ovn" {
+            return Err(anyhow!(
+              "Incus server does not support OVN networks"
+            ));
+          }
+        }
+      }
+      other => {
+        return Err(anyhow!(
+          "Invalid x-incus-compose network driver {other:?}: expected auto, bridge or ovn"
+        ));
+      }
+    }
+  }
+  // Last, so x-incus cannot drop or overwrite Komodo's ownership mark.
+  config.insert(RECORD_KEY.to_string(), record_id.to_string());
+  Ok(config)
+}
+
 /// Writes the record for a deploy of `project`, and creates the
 /// marked Incus project if it does not exist yet. This comes before
 /// any command which uses the Incus project: even if that command is
@@ -167,34 +243,79 @@ fn decide(
 pub async fn begin_deploy(
   client: &IncusClient,
   project: &str,
-  ownership: Ownership,
   files: ComposeFiles,
   incus_compose_version: Option<String>,
+  create_options: &ProjectCreateOptions,
 ) -> anyhow::Result<DeployRecord> {
   let incus_project = incus_project_name(project)?;
+  let dir = records_dir();
+  let lock = project_lock(&record_path(&dir, &incus_project));
+  let _guard = lock.lock().await;
+
+  // Re-check ownership under the lock so a concurrent first deploy
+  // of the same Incus project name cannot overwrite or remove the
+  // winner's record.
+  let existing_record = read(&dir, &incus_project)?;
+  let existing_project = client.project(&incus_project).await?;
+  let ownership = decide(
+    project,
+    &incus_project,
+    existing_record,
+    existing_project.as_ref(),
+  )?;
+
   let (id, is_new) = match ownership {
     Ownership::Own(record) => (record.id, false),
     Ownership::Missing => (Uuid::new_v4().to_string(), true),
+  };
+  let create_config = if is_new {
+    Some(build_project_config(client, &id, create_options).await?)
+  } else {
+    None
   };
   let record = DeployRecord {
     id,
     project: project.to_string(),
     incus_project,
-    marked: true,
     files,
     incus_compose_version,
     deployed_at: komodo_client::entities::komodo_timestamp(),
   };
-  write(&records_dir(), &record)?;
-  if is_new
-    && let Err(e) = client
-      .create_project(&record.incus_project, RECORD_KEY, &record.id)
+  write(&dir, &record)?;
+  if let Some(config) = create_config {
+    let description = format!("incus-compose: {project}");
+    if let Err(e) = client
+      .create_project(&record.incus_project, &description, &config)
       .await
-  {
-    let _ = forget(project);
-    return Err(e).context("Failed to create the Incus project");
+    {
+      // Only remove our record when Incus confirms the project does
+      // not exist or is not ours. If Incus created the project with
+      // our mark (e.g. answered 500 or timed out) or the result is
+      // unknown (GET also fails), keep the record so a retry recovers.
+      // Keeping a record is safe: an unmarked project is never owned.
+      match client.project(&record.incus_project).await {
+        Ok(None) => {
+          forget_if_id(&dir, &record.incus_project, &record.id);
+        }
+        Ok(Some(existing)) if !record.owns(&existing) => {
+          forget_if_id(&dir, &record.incus_project, &record.id);
+        }
+        Ok(Some(_)) | Err(_) => {}
+      }
+      return Err(e).context("Failed to create the Incus project");
+    }
   }
   Ok(record)
+}
+
+fn forget_if_id(dir: &Path, incus_project: &str, id: &str) {
+  if read(dir, incus_project)
+    .ok()
+    .flatten()
+    .is_some_and(|r| r.id == id)
+  {
+    let _ = std::fs::remove_file(record_path(dir, incus_project));
+  }
 }
 
 /// Removes the record of a project which isn't in Incus any more.
@@ -280,12 +401,11 @@ pub mod tests {
   use super::*;
   use crate::{incus::fake::FakeIncus, test_dir::test_dir};
 
-  pub fn record(project: &str, marked: bool) -> DeployRecord {
+  pub fn record(project: &str) -> DeployRecord {
     DeployRecord {
       id: format!("id-{project}"),
       project: project.to_string(),
       incus_project: incus_project_name(project).unwrap(),
-      marked,
       files: ComposeFiles {
         directory: String::from("/stacks/app"),
         files: vec![String::from("/stacks/app/compose.yaml")],
@@ -341,13 +461,11 @@ pub mod tests {
       decide(project, &name, record, Some(&existing))
     };
     assert!(matches!(
-      decide("app", "app", Some(record("app", true)), None).unwrap(),
+      decide("app", "app", Some(record("app")), None).unwrap(),
       Ownership::Missing
     ));
-    // Made by hand: no record, or unmarked even with an unmarked record.
-    for record in
-      [None, Some(record("app", true)), Some(record("app", false))]
-    {
+    // Made by hand: no record, or unmarked even with a record on disk.
+    for record in [None, Some(record("app"))] {
       let e =
         check("app", record, existing("app", None)).unwrap_err();
       assert!(e.to_string().contains("not created by Komodo"), "{e}");
@@ -355,14 +473,14 @@ pub mod tests {
     assert!(matches!(
       check(
         "app",
-        Some(record("app", true)),
+        Some(record("app")),
         existing("app", Some("id-app"))
       )
       .unwrap(),
       Ownership::Own(_)
     ));
     // Komodo's, but the records are gone or another Periphery's.
-    for record in [None, Some(record("app", false))] {
+    for record in [None, Some(record("app"))] {
       let e = check("app", record, existing("app", Some("other")))
         .unwrap_err();
       assert!(e.to_string().contains("deploy records"), "{e}");
@@ -370,7 +488,7 @@ pub mod tests {
     // `my_app` and `my-app` are the same Incus project.
     let e = check(
       "my-app",
-      Some(record("my_app", true)),
+      Some(record("my_app")),
       existing("my-app", Some("id-my_app")),
     )
     .unwrap_err();
@@ -380,7 +498,12 @@ pub mod tests {
       "{e}"
     );
     assert!(
-      e.to_string().contains("incus project delete my-app"),
+      e.to_string()
+        .contains("incus project delete --force my-app"),
+      "{e}"
+    );
+    assert!(
+      e.to_string().contains("deletes all remaining volumes"),
       "{e}"
     );
   }
@@ -407,7 +530,7 @@ pub mod tests {
     let dir = dir.join("records");
     assert!(read_all(&dir).unwrap().is_empty());
     assert!(read(&dir, "my-app").unwrap().is_none());
-    let record = record("my_app", true);
+    let record = record("my_app");
     write(&dir, &record).unwrap();
     assert_eq!(read(&dir, "my-app").unwrap().unwrap(), record);
     assert_eq!(read_all(&dir).unwrap(), [record]);

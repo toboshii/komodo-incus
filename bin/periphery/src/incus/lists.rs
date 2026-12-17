@@ -134,36 +134,30 @@ pub fn is_temporary(instance: &IncusInstance) -> bool {
 }
 
 /// Whether `network` is a managed network created by incus-compose
-/// for this project.
+/// for this compose project.
+///
+/// incus-compose does not set `user.incus-compose.managed` on
+/// networks; it identifies them by `managed: true` and the
+/// description `incus-compose: <project>:<network>`
+/// (`client/resource_network.go` `create`, `client/client.go`
+/// `newProjectClient`).
 pub fn is_project_network(
   network: &IncusNetwork,
   project: &str,
-  incus_project: &str,
 ) -> bool {
-  if !network.managed
-    || !is_true_config(&network.config, "user.incus-compose.managed")
-  {
+  if !network.managed {
     return false;
   }
-  if let Some(label) = network
-    .config
-    .get("user.label.incus-compose.project")
-    .or_else(|| network.config.get("user.incus-compose.project"))
-  {
-    return label == project || label == incus_project;
-  }
-  network.project.is_empty() || network.project == incus_project
+  network
+    .description
+    .strip_prefix("incus-compose: ")
+    .and_then(|rest| rest.strip_prefix(project))
+    .and_then(|rest| rest.strip_prefix(':'))
+    .is_some_and(|name| !name.is_empty())
 }
 
 fn is_true(instance: &IncusInstance, key: &str) -> bool {
-  is_true_config(&instance.config, key)
-}
-
-fn is_true_config(
-  config: &HashMap<String, String>,
-  key: &str,
-) -> bool {
-  config.get(key).is_some_and(|value| {
+  instance.config.get(key).is_some_and(|value| {
     matches!(
       value.to_lowercase().as_str(),
       "true" | "1" | "yes" | "on"
@@ -526,23 +520,15 @@ mod tests {
   #[test]
   fn only_projects_with_a_record_are_listed() {
     let (instances, projects, images) = fixture();
-    for records in [
-      vec![],
-      vec![record("other", true)],
-      vec![record("ktest", false)],
-    ] {
+    for records in [vec![], vec![record("other")]] {
       let lists = convert(&records, &projects, &instances, &images);
       assert!(lists.containers.is_empty());
       assert!(lists.projects.is_empty());
       assert!(lists.images.is_empty());
     }
     // Made again by hand after Komodo's was removed: not Komodo's.
-    let lists = convert(
-      &[record("ktest", true)],
-      &projects,
-      &instances,
-      &images,
-    );
+    let lists =
+      convert(&[record("ktest")], &projects, &instances, &images);
     assert!(lists.containers.is_empty());
   }
 
@@ -550,7 +536,7 @@ mod tests {
   fn instances_read_as_compose_containers() {
     let (mut instances, mut projects, images) = fixture();
     mark_ktest(&mut projects);
-    let records = [record("ktest", true)];
+    let records = [record("ktest")];
     let lists = convert(&records, &projects, &instances, &images);
     let containers = lists
       .containers
@@ -637,7 +623,7 @@ mod tests {
         (String::from("connect"), String::from("tcp:127.0.0.1:80")),
       ]),
     );
-    let records = [record("ktest", true)];
+    let records = [record("ktest")];
     let lists = convert(&records, &projects, &instances, &images);
     let web = lists
       .containers
@@ -879,18 +865,133 @@ mod tests {
   }
 
   #[test]
+  fn convert_ports_warns_once_per_invalid_key_and_returns_valid_ports()
+   {
+    use std::sync::{
+      Arc,
+      atomic::{AtomicUsize, Ordering},
+    };
+    struct WarnCounter(Arc<AtomicUsize>);
+    impl tracing::Subscriber for WarnCounter {
+      fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        *metadata.level() <= tracing::Level::WARN
+      }
+      fn new_span(
+        &self,
+        _span: &tracing::span::Attributes<'_>,
+      ) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+      }
+      fn record(
+        &self,
+        _span: &tracing::span::Id,
+        _values: &tracing::span::Record<'_>,
+      ) {
+      }
+      fn record_follows_from(
+        &self,
+        _span: &tracing::span::Id,
+        _follows: &tracing::span::Id,
+      ) {
+      }
+      fn event(&self, event: &tracing::Event<'_>) {
+        if *event.metadata().level() == tracing::Level::WARN {
+          self.0.fetch_add(1, Ordering::SeqCst);
+        }
+      }
+      fn enter(&self, _span: &tracing::span::Id) {}
+      fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    let count = Arc::new(AtomicUsize::new(0));
+    let subscriber = WarnCounter(count.clone());
+    tracing::subscriber::with_default(subscriber, || {
+      let empty = HashMap::new();
+      assert!(convert_ports("warn-test", "web-1", &empty).is_empty());
+      assert_eq!(count.load(Ordering::SeqCst), 0);
+
+      let devices = HashMap::from([
+        (
+          String::from("good"),
+          HashMap::from([
+            (String::from("type"), String::from("proxy")),
+            (
+              String::from("listen"),
+              String::from("tcp:0.0.0.0:8080"),
+            ),
+            (
+              String::from("connect"),
+              String::from("tcp:127.0.0.1:80"),
+            ),
+          ]),
+        ),
+        (
+          String::from("bad"),
+          HashMap::from([
+            (String::from("type"), String::from("proxy")),
+            (
+              String::from("listen"),
+              String::from("tcp:0.0.0.0:notaport"),
+            ),
+            (
+              String::from("connect"),
+              String::from("tcp:127.0.0.1:80"),
+            ),
+          ]),
+        ),
+      ]);
+      let ports = convert_ports("warn-test", "web-1", &devices);
+      assert_eq!(
+        ports,
+        [Port {
+          ip: Some(String::from("0.0.0.0")),
+          private_port: 80,
+          public_port: Some(8080),
+          typ: PortTypeEnum::TCP,
+        }]
+      );
+      // First time: logged once.
+      assert_eq!(count.load(Ordering::SeqCst), 1);
+      // Second time with the same key: not logged again.
+      let _ = convert_ports("warn-test", "web-1", &devices);
+      assert_eq!(count.load(Ordering::SeqCst), 1);
+      // Different key: logged once.
+      let _ = convert_ports("warn-test", "web-2", &devices);
+      assert_eq!(count.load(Ordering::SeqCst), 2);
+    });
+  }
+
+  #[test]
   fn timestamps_parse() {
     for (timestamp, seconds) in [
       ("1970-01-01T00:00:00Z", Some(0)),
+      // Leap year: divisible by 400.
       ("2000-02-29T12:00:01Z", Some(951825601)),
+      // Leap year: divisible by 4, not by 100.
+      ("2024-02-29T00:00:00Z", Some(1709164800)),
+      ("2024-02-30T00:00:00Z", None),
+      // Non-leap century: divisible by 100, not by 400.
+      ("1900-02-28T00:00:00Z", Some(-2203977600)),
+      ("1900-02-29T00:00:00Z", None),
+      // Non-leap year.
+      ("2026-02-28T00:00:00Z", Some(1772236800)),
+      ("2026-02-29T00:00:00Z", None),
+      // 30-day and 31-day month boundaries.
+      ("2026-04-30T00:00:00Z", Some(1777507200)),
+      ("2026-04-31T00:00:00Z", None),
+      ("2026-01-31T00:00:00Z", Some(1769817600)),
+      ("2026-01-32T00:00:00Z", None),
+      // Time range boundaries (each component individually out of range).
+      ("2026-01-01T23:59:59Z", Some(1767311999)),
+      ("2026-01-01T24:00:00Z", None),
+      ("2026-01-01T00:60:00Z", None),
+      ("2026-01-01T00:00:60Z", None),
       ("2026-12-17T07:38:11.540474754Z", Some(1797493091)),
       ("", None),
       ("2026-12-17", None),
       ("garbage", None),
       ("0001-01-01T00:00:00Z", None),
       ("2026-99-99T99:99:99Z", None),
-      ("2026-02-29T00:00:00Z", None),
-      ("2026-01-01T24:00:00Z", None),
       ("2026-01-01T00:00:00.abcZ", None),
     ] {
       assert_eq!(parse_timestamp(timestamp), seconds, "{timestamp}");
@@ -899,59 +1000,48 @@ mod tests {
 
   #[test]
   fn project_networks_are_identified() {
-    let net = |managed, project: &str, config: &[(&str, &str)]| {
-      IncusNetwork {
-        name: String::from("n"),
-        managed,
-        project: project.to_string(),
-        config: config
-          .iter()
-          .map(|(k, v)| (k.to_string(), v.to_string()))
-          .collect(),
-      }
+    let net = |managed, description: &str| IncusNetwork {
+      name: String::from("n"),
+      managed,
+      description: description.to_string(),
+      network_type: String::from("bridge"),
+      status: String::from("Created"),
     };
+    // Unmanaged host interface, even with a matching description.
     assert!(!is_project_network(
-      &net(
-        false,
-        "default",
-        &[("user.incus-compose.managed", "true")]
-      ),
+      &net(false, "incus-compose: my_app:default"),
       "my_app",
-      "my-app",
+    ));
+    // Default Incus bridge without incus-compose description.
+    assert!(!is_project_network(&net(true, ""), "my_app"));
+    // Another project's network, including prefix-similar name.
+    assert!(!is_project_network(
+      &net(true, "incus-compose: other:default"),
+      "my_app",
     ));
     assert!(!is_project_network(
-      &net(true, "default", &[]),
+      &net(true, "incus-compose: my_app2:default"),
       "my_app",
-      "my-app",
     ));
+    // Sanitized name does not match original compose project name.
     assert!(!is_project_network(
-      &net(
-        true,
-        "default",
-        &[
-          ("user.incus-compose.managed", "true"),
-          ("user.label.incus-compose.project", "other"),
-        ],
-      ),
+      &net(true, "incus-compose: my-app:default"),
       "my_app",
-      "my-app",
     ));
+    // Empty network name after colon.
+    assert!(!is_project_network(
+      &net(true, "incus-compose: my_app:"),
+      "my_app",
+    ));
+    // Real incus-compose bridge network in default project (no user.* keys).
     assert!(is_project_network(
-      &net(
-        true,
-        "default",
-        &[
-          ("user.incus-compose.managed", "true"),
-          ("user.label.incus-compose.project", "my_app"),
-        ],
-      ),
+      &net(true, "incus-compose: my_app:default"),
       "my_app",
-      "my-app",
     ));
+    // Real incus-compose OVN network in the stack's project.
     assert!(is_project_network(
-      &net(true, "my-app", &[("user.incus-compose.managed", "true")]),
+      &net(true, "incus-compose: my_app:backend"),
       "my_app",
-      "my-app",
     ));
   }
 }

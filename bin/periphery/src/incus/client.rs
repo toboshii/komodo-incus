@@ -51,13 +51,14 @@ impl IncusClient {
       .await
   }
 
-  /// Creates a project with one config key set (the deploy record
-  /// mark). Fails if the project already exists or Incus returns 404.
+  /// Creates a project with the given description and config (which
+  /// includes the deploy record mark). Fails if the project already
+  /// exists or Incus returns 404.
   pub async fn create_project(
     &self,
     name: &str,
-    key: &str,
-    value: &str,
+    description: &str,
+    config: &HashMap<String, String>,
   ) -> anyhow::Result<()> {
     self
       .request::<serde_json::Value>(
@@ -65,9 +66,8 @@ impl IncusClient {
         "/1.0/projects",
         Some(serde_json::json!({
           "name": name,
-          "config": {
-            key: value,
-          },
+          "description": description,
+          "config": config,
         })),
       )
       .await?
@@ -75,6 +75,101 @@ impl IncusClient {
         format!("Incus has no /1.0/projects ({name})")
       })?;
     Ok(())
+  }
+
+  /// Every network across all projects, including host interfaces.
+  pub async fn all_networks(
+    &self,
+  ) -> anyhow::Result<Vec<IncusNetwork>> {
+    self
+      .get("/1.0/networks?recursion=1&all-projects=true")
+      .await
+  }
+
+  /// Whether the server runs IncusOS, by probing incusd's `/os/1.0`
+  /// proxy (400 or 404 means not IncusOS).
+  pub async fn is_incus_os(&self) -> anyhow::Result<bool> {
+    let response = self
+      .0
+      .request(Method::GET, "http://incus/os/1.0")
+      .send()
+      .await
+      .with_context(|| {
+        format!(
+          "Failed to reach Incus at {}",
+          config().incus_socket.display()
+        )
+      })?;
+    let status = response.status();
+    if status.is_success() {
+      Ok(true)
+    } else if matches!(
+      status,
+      StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND
+    ) {
+      Ok(false)
+    } else {
+      Err(anyhow!("GET /os/1.0 ({status})"))
+    }
+  }
+
+  /// Whether the server supports OVN networks, matching incus-compose's
+  /// `probeOVN`.
+  pub async fn probe_ovn(&self, server: &IncusServer) -> bool {
+    if !server.has_incus_75() {
+      return false;
+    }
+    if let Ok(networks) = self.all_networks().await {
+      if networks
+        .iter()
+        .any(|n| n.network_type == "ovn" && n.status == "Created")
+      {
+        return true;
+      }
+      if matches!(self.is_incus_os().await, Ok(false)) {
+        let bridge = server
+          .config
+          .get("network.ovn.integration_bridge")
+          .and_then(|v| v.as_str())
+          .filter(|s| !s.is_empty())
+          .unwrap_or("br-int");
+        if !networks.iter().any(|n| n.name == bridge) {
+          return false;
+        }
+      }
+    }
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let probe_name = format!("ic-probe-{}", &suffix[..6]);
+    let created = self
+      .request::<serde_json::Value>(
+        Method::POST,
+        "/1.0/networks?project=default",
+        Some(serde_json::json!({
+          "name": probe_name,
+          "type": "ovn",
+          "config": {
+            "network": "none",
+          },
+        })),
+      )
+      .await
+      .ok()
+      .flatten()
+      .is_some();
+    if !created {
+      return false;
+    }
+    let _ = self
+      .request::<serde_json::Value>(
+        Method::DELETE,
+        &format!(
+          "/1.0/networks/{}?project=default",
+          urlencoding::encode(&probe_name)
+        ),
+        None,
+      )
+      .await;
+    true
   }
 
   /// The networks visible in one project.
@@ -263,8 +358,21 @@ where
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct IncusServer {
   #[serde(default, deserialize_with = "null_default")]
+  pub api_extensions: Vec<String>,
+  #[serde(default, deserialize_with = "null_default")]
   pub config: HashMap<String, serde_json::Value>,
   pub environment: IncusEnvironment,
+}
+
+impl IncusServer {
+  /// Whether the server has the Incus 7.5 extension incus-compose
+  /// requires before enabling OVN networks (`shared.Incus75Extension`).
+  pub fn has_incus_75(&self) -> bool {
+    self
+      .api_extensions
+      .iter()
+      .any(|ext| ext == "gpu_physical_clique")
+  }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -317,9 +425,11 @@ pub struct IncusNetwork {
   #[serde(default)]
   pub managed: bool,
   #[serde(default)]
-  pub project: String,
-  #[serde(default, deserialize_with = "null_default")]
-  pub config: HashMap<String, String>,
+  pub description: String,
+  #[serde(default, rename = "type")]
+  pub network_type: String,
+  #[serde(default)]
+  pub status: String,
 }
 
 #[cfg(test)]

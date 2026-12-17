@@ -42,3 +42,56 @@ export function allowContainerBatchActions(
 ): boolean {
   return Boolean(selectable && !incus);
 }
+
+/**
+ * Whether image delete / batch delete may be shown. Periphery refuses
+ * DeleteImage on an Incus Server.
+ */
+export function allowImageDelete(incus: boolean): boolean {
+  return !incus;
+}
+
+/** The IDs of Servers running Incus rather than Docker. */
+export function incusServerIds(
+  servers:
+    | readonly {
+        id: string;
+        info: { container_runtime?: Types.ContainerRuntime };
+      }[]
+    | undefined,
+): Set<string> {
+  const ids = new Set<string>();
+  for (const server of servers ?? []) {
+    if (isIncusRuntime(server.info.container_runtime)) {
+      ids.add(server.id);
+    }
+  }
+  return ids;
+}
+
+/**
+ * Whether any container row on a multi-server table belongs to a
+ * non-Incus Server and can therefore be selected for batch actions.
+ */
+export function hasSelectableContainers(
+  containers: readonly { server_id?: string }[],
+  incusServers: ReadonlySet<string>,
+): boolean {
+  return containers.some(
+    (container) => !incusServers.has(container.server_id ?? ""),
+  );
+}
+
+/**
+ * Selection keys for only the selectable (non-Incus) container rows on
+ * the global Containers page.
+ */
+export function selectableContainerKeys(
+  containers: readonly { server_id?: string; name: string }[],
+  incusServers: ReadonlySet<string>,
+  selectKey: (serverId: string | undefined, name: string) => string,
+): string[] {
+  return containers
+    .filter((container) => !incusServers.has(container.server_id ?? ""))
+    .map(({ server_id, name }) => selectKey(server_id, name));
+}

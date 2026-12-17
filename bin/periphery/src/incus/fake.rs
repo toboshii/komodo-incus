@@ -133,11 +133,14 @@ impl FakeIncus {
       .unwrap();
   }
 
-  pub fn project_config(&self, name: &str) -> Value {
+  pub fn project_json(&self, name: &str) -> Value {
     let project =
       std::fs::read(self.dir.join("projects").join(name)).unwrap();
-    serde_json::from_slice::<Value>(&project).unwrap()["config"]
-      .take()
+    serde_json::from_slice(&project).unwrap()
+  }
+
+  pub fn project_config(&self, name: &str) -> Value {
+    self.project_json(name)["config"].take()
   }
 
   pub fn instance(&self, project: &str, name: &str, config: Value) {
@@ -273,6 +276,13 @@ fn answer(
     return error(StatusCode::INTERNAL_SERVER_ERROR, "it broke");
   }
   match (method.as_str(), segments.as_slice()) {
+    ("GET", ["os", "1.0"]) => {
+      if dir.join("incus-os").exists() {
+        ok(json!({}))
+      } else {
+        error(StatusCode::BAD_REQUEST, "not IncusOS")
+      }
+    }
     ("GET", ["1.0"]) => {
       let server = std::fs::read(dir.join("server.json")).unwrap();
       ok(serde_json::from_slice(&server).unwrap())
@@ -309,6 +319,17 @@ fn answer(
         serde_json::from_slice::<Value>(body).unwrap();
       let name = project["name"].as_str().unwrap().to_string();
       let path = dir.join("projects").join(&name);
+      if dir.join("race-foreign-POST-projects").exists() {
+        std::fs::write(
+          &path,
+          json!({ "name": name, "description": "", "config": {} })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.join("instances").join(&name))
+          .unwrap();
+        return error(StatusCode::CONFLICT, "Project already exists");
+      }
       if path.exists() {
         return error(StatusCode::CONFLICT, "Project already exists");
       }
@@ -318,6 +339,12 @@ fn answer(
       std::fs::write(&path, project.to_string()).unwrap();
       std::fs::create_dir_all(dir.join("instances").join(&name))
         .unwrap();
+      if dir.join("fail-after-create-POST-projects").exists() {
+        return error(
+          StatusCode::INTERNAL_SERVER_ERROR,
+          "timed out after create",
+        );
+      }
       ok(json!({}))
     }
     ("GET", ["1.0", "projects", name]) => {
@@ -351,17 +378,28 @@ fn answer(
     }
     ("GET", ["1.0", "networks"]) => {
       if !query.contains("recursion=1")
-        || !query.split('&').any(|pair| pair.starts_with("project="))
+        || (!query.contains("all-projects=true")
+          && !query
+            .split('&')
+            .any(|pair| pair.starts_with("project=")))
       {
         return error(
           StatusCode::BAD_REQUEST,
-          "need recursion=1 and project",
+          "need recursion=1 and project or all-projects",
         );
       }
       let networks = std::fs::read(dir.join("networks.json"))
         .map(|networks| serde_json::from_slice(&networks).unwrap());
       ok(networks.unwrap_or_else(|_| json!([])))
     }
+    ("POST", ["1.0", "networks"]) => {
+      if dir.join("ovn-supported").exists() {
+        ok(json!({}))
+      } else {
+        error(StatusCode::BAD_REQUEST, "OVN is not configured")
+      }
+    }
+    ("DELETE", ["1.0", "networks", _name]) => ok(json!({})),
     ("GET", ["1.0", "images"]) => {
       if !query.contains("recursion=1")
         || !query.contains("all-projects=true")
@@ -382,16 +420,21 @@ fn answer(
       let protected = dir.join(format!("protected-{name}")).exists();
       let slow = dir.join(format!("slow-{name}")).exists();
       let slow_gone = dir.join(format!("slow-gone-{name}")).exists();
+      let wait_404 = dir.join(format!("wait-404-{name}")).exists();
+      let wait_404_gone =
+        dir.join(format!("wait-404-gone-{name}")).exists();
       if !path.exists() {
         return error(StatusCode::NOT_FOUND, "Instance not found");
       }
-      if !protected && !slow {
+      if !protected && !slow && !wait_404 {
         std::fs::remove_file(path).unwrap();
       }
       let id = if protected {
         "failed"
       } else if slow || slow_gone {
         "slow"
+      } else if wait_404 || wait_404_gone {
+        "notfound"
       } else {
         "done"
       };
@@ -426,6 +469,9 @@ fn answer(
           "status_code": 103,
           "err": "",
         })),
+        "notfound" => {
+          error(StatusCode::NOT_FOUND, "Operation not found")
+        }
         _ => ok(json!({
           "id": id,
           "status": "Success",
