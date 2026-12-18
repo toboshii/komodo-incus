@@ -17,6 +17,14 @@ import { Types } from "komodo_client";
 import { useState } from "react";
 import { useSearchCombobox } from "mogh_ui";
 import { nextTerminalName } from "@/lib/links";
+import {
+  allowContainerAttach,
+  effectiveContainerTerminalMode,
+  terminalCommands,
+} from "@/lib/server-runtime";
+import { useIsIncusServer } from "@/resources/server/runtime";
+import { useStack } from "@/resources/stack";
+import { useDeployment } from "@/resources/deployment";
 
 export interface NewTerminalProps extends ComboboxProps {
   target: Types.TerminalTarget;
@@ -48,9 +56,33 @@ export default function NewTerminal({
   const picker = useSearchCombobox();
   const { search, combobox } = picker;
 
+  const isServer = target.type === "Server";
+  const stackServerId = useStack(
+    target.type === "Stack" ? target.params.stack : undefined,
+  )?.info.server_id;
+  const deploymentServerId = useDeployment(
+    target.type === "Deployment" ? target.params.deployment : undefined,
+  )?.info.server_id;
+  const serverId =
+    target.type === "Container"
+      ? target.params.server
+      : target.type === "Stack"
+        ? stackServerId
+        : target.type === "Deployment"
+          ? deploymentServerId
+          : undefined;
+  const incus = useIsIncusServer(serverId);
+  const allowAttach = allowContainerAttach(incus);
+
   const create = async (command: string | undefined, isServer: boolean) => {
     if (!existingTerminals) return;
     const name = nextTerminalName(command, service, existingTerminals);
+    const mode = effectiveContainerTerminalMode(
+      !isServer && !command
+        ? Types.ContainerTerminalMode.Attach
+        : Types.ContainerTerminalMode.Exec,
+      incus,
+    );
     await createTerminal({
       // Only Stack targets are given services to choose from.
       target:
@@ -59,10 +91,7 @@ export default function NewTerminal({
           : target,
       name,
       command,
-      mode:
-        !isServer && !command
-          ? Types.ContainerTerminalMode.Attach
-          : Types.ContainerTerminalMode.Exec,
+      mode,
     });
     refetchTerminals();
     setTimeout(() => {
@@ -72,11 +101,8 @@ export default function NewTerminal({
     }, 100);
   };
 
-  const isServer = target.type === "Server";
-
-  const defaultCommands = isServer
-    ? BASE_COMMANDS
-    : [...BASE_COMMANDS, "attach"];
+  const defaultCommands =
+    isServer || !allowAttach ? BASE_COMMANDS : [...BASE_COMMANDS, "attach"];
   // The custom commands are kept under the user, and cleared with the
   // user's drafts on sign out (see lib/drafts.ts): a command line is
   // where credentials get pasted (`mysql -uroot -p...`), and the list
@@ -85,7 +111,8 @@ export default function NewTerminal({
     key: isServer ? "server-commands-v2" : "container-commands-v2",
     defaultValue: defaultCommands,
   });
-  const filtered = filterBySplit(commands, search, (item) => item);
+  const visibleCommands = terminalCommands(commands, isServer, incus);
+  const filtered = filterBySplit(visibleCommands, search, (item) => item);
 
   return (
     <SearchPicker
@@ -96,7 +123,8 @@ export default function NewTerminal({
           setService(command);
         } else {
           create(
-            command === "Default" || (!isServer && command === "attach")
+            command === "Default" ||
+              (!isServer && allowAttach && command === "attach")
               ? undefined
               : command === "Custom"
                 ? search

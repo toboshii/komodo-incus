@@ -107,6 +107,53 @@ impl Resolve<crate::api::Args> for CreateContainerExecTerminal {
     self,
     args: &crate::api::Args,
   ) -> anyhow::Result<Terminal> {
+    if crate::incus::enabled() {
+      if crate::incus::config().disable_container_terminals {
+        return Err(anyhow!(
+          "Container Terminals are disabled in the Periphery config"
+        ));
+      }
+      let CreateContainerExecTerminal {
+        name,
+        target,
+        container,
+        command,
+        recreate,
+      } = self;
+      if matches!(target, TerminalTarget::Deployment { .. }) {
+        return Err(anyhow!(
+          "Deployments are not supported on an Incus Server. Use a Stack with one service."
+        ));
+      }
+      validate_container_name(&container)?;
+      let resolved =
+        crate::incus::exec::resolve_container(&container).await?;
+      let command = command
+        .and_then(optional_string)
+        .unwrap_or_else(|| String::from("sh"));
+      let exec_command =
+        crate::incus::exec::build_exec_command(&resolved, &command)?;
+      let env = crate::incus::exec::exec_env();
+      let existing = list_terminals(Some(&target)).await;
+      return create_terminal_with_env(
+        name.and_then(optional_string).unwrap_or_else(|| {
+          format!("exec-{container}-{}", existing.len())
+        }),
+        target,
+        Some(exec_command),
+        env,
+        recreate,
+      )
+      .await
+      .map(|terminal| Terminal {
+        name: terminal.name.clone(),
+        target: terminal.target.clone(),
+        target_name: None,
+        command: terminal.command.clone(),
+        stored_size_kb: terminal.history.size_kb(),
+        created_at: terminal.created_at,
+      });
+    }
     if periphery_config().disable_container_terminals {
       return Err(anyhow!(
         "Container Terminals are disabled in the Periphery config"
@@ -163,6 +210,11 @@ impl Resolve<crate::api::Args> for CreateContainerAttachTerminal {
     self,
     args: &crate::api::Args,
   ) -> anyhow::Result<Terminal> {
+    if crate::incus::enabled() {
+      return Err(anyhow!(
+        "Container attach terminals are not supported on an Incus Server. Use an exec terminal instead."
+      ));
+    }
     if periphery_config().disable_container_terminals {
       return Err(anyhow!(
         "Container Terminals are disabled in the Periphery config"

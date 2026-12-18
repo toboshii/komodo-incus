@@ -33,6 +33,8 @@ thread_local! {
     const { Cell::new(None) };
   static INCUS_COMPOSE_CONFIG_DIR: RefCell<Option<OsString>> =
     const { RefCell::new(None) };
+  static INCUS_BIN: RefCell<Option<String>> =
+    const { RefCell::new(None) };
 }
 
 pub fn config() -> Option<&'static PeripheryConfig> {
@@ -43,6 +45,10 @@ pub fn incus_compose_config_dir() -> Option<OsString> {
   INCUS_COMPOSE_CONFIG_DIR.with(|dir| dir.borrow().clone())
 }
 
+pub fn incus_bin() -> Option<String> {
+  INCUS_BIN.with(|bin| bin.borrow().clone())
+}
+
 pub struct FakeIncus {
   dir: Arc<TestDir>,
 }
@@ -51,6 +57,7 @@ impl Drop for FakeIncus {
   fn drop(&mut self) {
     CONFIG.set(None);
     INCUS_COMPOSE_CONFIG_DIR.with(|dir| *dir.borrow_mut() = None);
+    INCUS_BIN.with(|bin| *bin.borrow_mut() = None);
   }
 }
 
@@ -75,6 +82,16 @@ impl FakeIncus {
       dir.join("incus-compose"),
     )
     .unwrap();
+    std::os::unix::fs::symlink(
+      Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("src/incus/fixtures/incus"),
+      dir.join("incus"),
+    )
+    .unwrap();
+    INCUS_BIN.with(|bin| {
+      *bin.borrow_mut() =
+        Some(dir.join("incus").display().to_string());
+    });
 
     let mut config = PeripheryConfig {
       container_runtime: ContainerRuntime::Incus,
@@ -134,6 +151,24 @@ impl FakeIncus {
       .unwrap_or_default();
     self.set("calls", "");
     calls.lines().map(str::to_string).collect()
+  }
+
+  /// The arguments passed to the fake `incus` CLI on its last run.
+  pub fn incus_args(&self) -> Vec<String> {
+    std::fs::read_to_string(self.dir.join("incus-args"))
+      .unwrap_or_default()
+      .lines()
+      .map(str::to_string)
+      .collect()
+  }
+
+  /// The `INCUS_*` environment variables passed to the fake `incus` CLI.
+  pub fn incus_env(&self) -> Vec<String> {
+    std::fs::read_to_string(self.dir.join("incus-env"))
+      .unwrap_or_default()
+      .lines()
+      .map(str::to_string)
+      .collect()
   }
 
   /// An Incus project, made by hand unless it is given a mark.

@@ -94,6 +94,24 @@ pub async fn create_terminal(
   command: Option<String>,
   recreate: TerminalRecreateMode,
 ) -> anyhow::Result<Arc<PeripheryTerminal>> {
+  create_terminal_with_env(
+    name,
+    target,
+    command,
+    Vec::new(),
+    recreate,
+  )
+  .await
+}
+
+#[instrument("CreateTerminalInner", skip_all, fields(name))]
+pub async fn create_terminal_with_env(
+  name: String,
+  target: TerminalTarget,
+  command: Option<String>,
+  env: Vec<(String, String)>,
+  recreate: TerminalRecreateMode,
+) -> anyhow::Result<Arc<PeripheryTerminal>> {
   let command = command.unwrap_or_else(|| {
     periphery_config().default_terminal_command.clone()
   });
@@ -128,9 +146,14 @@ pub async fn create_terminal(
     }
   }
   let terminal = Arc::new(
-    PeripheryTerminal::new(name.clone(), target.clone(), command)
-      .await
-      .context("Failed to init terminal")?,
+    PeripheryTerminal::new(
+      name.clone(),
+      target.clone(),
+      command,
+      env,
+    )
+    .await
+    .context("Failed to init terminal")?,
   );
   if let Some(prev) = terminals
     .insert(
@@ -386,6 +409,7 @@ impl PeripheryTerminal {
     name: String,
     target: TerminalTarget,
     command: String,
+    env: Vec<(String, String)>,
   ) -> anyhow::Result<PeripheryTerminal> {
     trace!("Creating Terminal | Command: {command}");
 
@@ -407,6 +431,9 @@ impl PeripheryTerminal {
 
     cmd.env("TERM", "xterm-256color");
     cmd.env("COLORTERM", "truecolor");
+    for (key, value) in env {
+      cmd.env(key, value);
+    }
 
     let mut child = terminal
       .slave

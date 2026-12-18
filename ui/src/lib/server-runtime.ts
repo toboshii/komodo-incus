@@ -52,6 +52,43 @@ export function allowImageDelete(incus: boolean): boolean {
 }
 
 /**
+ * Whether container attach terminals may be offered. Periphery refuses
+ * attach on an Incus Server because `incus console` behaves differently.
+ */
+export function allowContainerAttach(incus: boolean): boolean {
+  return !incus;
+}
+
+/**
+ * Commands shown in the container terminal picker. Omits "attach" on
+ * Incus Servers even when it was saved in local storage from a Docker Server.
+ */
+export function terminalCommands(
+  commands: readonly string[],
+  isServer: boolean,
+  incus: boolean,
+): string[] {
+  if (isServer || allowContainerAttach(incus)) {
+    return [...commands];
+  }
+  return commands.filter((command) => command !== "attach");
+}
+
+/**
+ * Effective container terminal mode, falling back to Exec when attach
+ * is not allowed (for example after switching from a Docker Server to
+ * an Incus Server in the New Terminal dialog).
+ */
+export function effectiveContainerTerminalMode(
+  mode: Types.ContainerTerminalMode,
+  incus: boolean,
+): Types.ContainerTerminalMode {
+  return allowContainerAttach(incus)
+    ? mode
+    : Types.ContainerTerminalMode.Exec;
+}
+
+/**
  * The IDs of Servers running Incus rather than Docker, or `undefined`
  * while the full Server list has not been loaded yet.
  */
