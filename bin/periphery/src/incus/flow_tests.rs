@@ -1936,3 +1936,314 @@ async fn inspect_container_resolves_owned_and_refuses_foreign_and_errors()
   .await
   .unwrap_err();
 }
+
+#[tokio::test]
+async fn one_off_run_passes_0600_override_file_and_cleans_up() {
+  use std::{collections::HashMap, path::PathBuf};
+
+  let fake = FakeIncus::start("one-off-ok");
+  let stack = fake.stack("my_app");
+  let mut req = fake.run(stack, "web");
+  req.command =
+    Some(vec![String::from("-c"), String::from("echo hello")]);
+  req.no_tty = Some(true);
+  req.no_deps = Some(true);
+  req.service_ports = Some(true);
+  req.workdir = Some(String::from("/work"));
+  req.user = Some(String::from("1000:1000"));
+  req.entrypoint = Some(String::from("/bin/sh"));
+  req.env = Some(HashMap::from([
+    (String::from("API_SECRET"), String::from("pa$sword_123")),
+    (String::from("PLAIN"), String::from("ok")),
+  ]));
+  req
+    .replacers
+    .push((String::from("pa$sword_123"), String::from("API_SECRET")));
+
+  // Dispatches through ComposeRun::resolve when incus::enabled().
+  let log = req.resolve(&args()).await.unwrap();
+  assert!(log.success, "{log:#?}");
+  assert_eq!(log.stage, "Compose Run");
+  assert!(log.stdout.contains("one-off ok"), "{log:#?}");
+
+  // No secret in argv (calls), process env, or returned log.
+  let calls = fake.calls();
+  assert_eq!(
+    calls,
+    [
+      "my_app: run --rm --no-tty --no-deps --service-ports --workdir /work --user 1000:1000 --entrypoint /bin/sh -- web -c echo hello"
+    ]
+  );
+  assert!(!calls.join("\n").contains("pa$sword_123"));
+  assert!(!calls.join("\n").contains("-e "));
+  let child_env = std::fs::read_to_string(fake.path("env")).unwrap();
+  assert!(!child_env.contains("pa$sword_123"), "{child_env}");
+  assert!(!log.command.contains("pa$sword_123"), "{log:#?}");
+  assert!(!log.stdout.contains("pa$sword_123"), "{log:#?}");
+  assert!(!log.stderr.contains("pa$sword_123"), "{log:#?}");
+
+  // Override file had mode 600 inside a 700 dir, with `$` escaped as `$$`.
+  assert_eq!(
+    std::fs::read_to_string(fake.path("run-env-mode"))
+      .unwrap()
+      .trim(),
+    "600"
+  );
+  assert_eq!(
+    std::fs::read_to_string(fake.path("run-env-dir-mode"))
+      .unwrap()
+      .trim(),
+    "700"
+  );
+  let contents =
+    std::fs::read_to_string(fake.path("run-env-contents")).unwrap();
+  assert!(contents.contains("pa$$sword_123"), "{contents}");
+  assert!(contents.contains("PLAIN: ok"), "{contents}");
+
+  // Temporary file and its parent directory were removed after success.
+  let temp_path = PathBuf::from(
+    std::fs::read_to_string(fake.path("run-env-path")).unwrap(),
+  );
+  assert!(
+    !temp_path.exists(),
+    "temp file left behind: {temp_path:?}"
+  );
+  assert!(
+    !temp_path.parent().unwrap().exists(),
+    "temp dir left behind: {:?}",
+    temp_path.parent()
+  );
+
+  // Deploy record and marked Incus project were created.
+  let record = fake.record("my-app").unwrap();
+  assert_eq!(record.project, "my_app");
+  assert_eq!(
+    fake.project_config("my-app")["user.komodo.record"],
+    json!(record.id)
+  );
+}
+
+#[tokio::test]
+async fn one_off_run_cleans_up_temp_file_after_failure_and_cancel() {
+  use std::{collections::HashMap, path::PathBuf, time::Duration};
+
+  // 1. Failure after incus-compose read the override file.
+  let fake = FakeIncus::start("one-off-fail-cancel");
+  fake.set("fail-run-after", "");
+  let mut req = fake.run(fake.stack("fail_app"), "web");
+  req.env = Some(HashMap::from([(
+    String::from("SECRET"),
+    String::from("s3cr$t"),
+  )]));
+  let log = super::compose::run(req, &args()).await.unwrap();
+  assert!(!log.success, "{log:#?}");
+  assert!(log.stderr.contains("run failed"), "{log:#?}");
+  let fail_path = PathBuf::from(
+    std::fs::read_to_string(fake.path("run-env-path")).unwrap(),
+  );
+  assert!(!fail_path.exists(), "temp file left after failure");
+  assert!(
+    !fail_path.parent().unwrap().exists(),
+    "temp dir left after failure"
+  );
+  fake.unset("fail-run-after");
+  fake.unset("run-env-path");
+
+  // 2. Cancel (drop the future while incus-compose run is in progress).
+  fake.set("hang-run", "");
+  let mut req = fake.run(fake.stack("cancel_app"), "web");
+  req.env = Some(HashMap::from([(
+    String::from("SECRET"),
+    String::from("cancel$val"),
+  )]));
+  let handle =
+    tokio::spawn(
+      async move { super::compose::run(req, &args()).await },
+    );
+  let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+  while !fake.path("hanging").exists() {
+    assert!(
+      tokio::time::Instant::now() < deadline,
+      "timed out waiting for hang-run"
+    );
+    tokio::time::sleep(Duration::from_millis(20)).await;
+  }
+  let cancel_path = PathBuf::from(
+    std::fs::read_to_string(fake.path("run-env-path")).unwrap(),
+  );
+  assert!(
+    cancel_path.exists(),
+    "temp file should exist while incus-compose is running"
+  );
+  handle.abort();
+  let _ = handle.await;
+  assert!(!cancel_path.exists(), "temp file left after cancel");
+  assert!(
+    !cancel_path.parent().unwrap().exists(),
+    "temp dir left after cancel"
+  );
+}
+
+#[tokio::test]
+async fn one_off_run_refuses_detach_and_all_invalid_inputs() {
+  use std::collections::HashMap;
+
+  let fake = FakeIncus::start("one-off-refusals");
+
+  // 1. --rm with -d / --detach is refused with a clear message.
+  let mut req = fake.run(fake.stack("det_app"), "web");
+  req.detach = Some(true);
+  let log = super::compose::run(req, &args()).await.unwrap();
+  assert!(!log.success, "{log:#?}");
+  assert_eq!(log.stage, "Compose Run");
+  assert!(log.stderr.contains("--rm"), "{log:#?}");
+  assert!(log.stderr.contains("-d"), "{log:#?}");
+  assert!(fake.calls().is_empty());
+  assert!(fake.record("det-app").is_none());
+
+  // 2. Empty service name is refused.
+  let req = fake.run(fake.stack("empty_svc"), "");
+  let log = super::compose::run(req, &args()).await.unwrap();
+  assert!(!log.success, "{log:#?}");
+  assert_eq!(log.stage, "Compose Run");
+  assert!(log.stderr.contains("Service name"), "{log:#?}");
+  assert!(fake.calls().is_empty());
+
+  // 3. Unsupported stack setting (compose wrapper / registry account).
+  let mut stack = fake.stack("wrap_app");
+  stack.config.compose_cmd_wrapper =
+    String::from("sops [[COMPOSE_COMMAND]]");
+  let log = super::compose::run(fake.run(stack, "web"), &args())
+    .await
+    .unwrap();
+  assert!(!log.success, "{log:#?}");
+  assert_eq!(log.stage, "Check Stack");
+  assert!(log.stderr.contains("wrapper"), "{log:#?}");
+  assert!(fake.calls().is_empty());
+
+  // 4. Invalid env variable name fails closed without leaking value.
+  let mut req = fake.run(fake.stack("bad_env"), "web");
+  req.env = Some(HashMap::from([(
+    String::from("BAD KEY"),
+    String::from("never_leak_me"),
+  )]));
+  let log = super::compose::run(req, &args()).await.unwrap();
+  assert!(!log.success, "{log:#?}");
+  assert_eq!(log.stage, "Write Run Env");
+  assert!(log.stderr.contains("Invalid run env"), "{log:#?}");
+  assert!(!log.stderr.contains("never_leak_me"), "{log:#?}");
+  assert!(fake.calls().is_empty());
+
+  // 5. Foreign Incus project is refused and left untouched.
+  fake.project("foreign-app", None);
+  let req = fake.run(fake.stack("foreign_app"), "web");
+  let log = super::compose::run(req, &args()).await.unwrap();
+  assert!(!log.success, "{log:#?}");
+  assert_eq!(log.stage, "Check Incus Project");
+  assert!(
+    log.stderr.contains("was not created by Komodo"),
+    "{log:#?}"
+  );
+  assert_eq!(
+    fake.project_config("foreign-app"),
+    json!({ "user.keep": "me" })
+  );
+  assert!(fake.calls().is_empty());
+
+  // 6. Compose file with top-level x-incus is refused before creating project.
+  let stack = fake.stack("xincus_run");
+  fake.set(
+    "app/compose.yaml",
+    "services:\n  web:\n    image: busybox\nx-incus:\n  user.a: secret_val\n",
+  );
+  let log = super::compose::run(fake.run(stack, "web"), &args())
+    .await
+    .unwrap();
+  assert!(!log.success, "{log:#?}");
+  assert_eq!(log.stage, "Check Incus Project");
+  assert!(log.stderr.contains("x-incus"), "{log:#?}");
+  assert!(!log.stderr.contains("secret_val"), "{log:#?}");
+  assert!(!fake.path("projects/xincus-run").exists());
+  assert!(fake.record("xincus-run").is_none());
+
+  // 7. Empty env map does not write any override file.
+  let mut req = fake.run(fake.stack("no_env_app"), "web");
+  req.env = Some(HashMap::new());
+  let log = super::compose::run(req, &args()).await.unwrap();
+  assert!(log.success, "{log:#?}");
+  assert!(!fake.path("run-env-path").exists());
+
+  // 8. Uses current configured project name (project_name(true)), not
+  // a stale deployed project name from stack.info.
+  let mut renamed = fake.stack("new_run_proj");
+  renamed.info.deployed_project_name =
+    Some(String::from("old_run_proj"));
+  let log = super::compose::run(fake.run(renamed, "web"), &args())
+    .await
+    .unwrap();
+  assert!(log.success, "{log:#?}");
+  assert_eq!(
+    fake.calls().last().unwrap(),
+    "new_run_proj: run --rm -- web"
+  );
+  assert!(fake.record("new-run-proj").is_some());
+  assert!(fake.record("old-run-proj").is_none());
+}
+
+#[tokio::test]
+async fn one_off_run_pull_runs_before_run_and_stops_on_pull_failure()
+{
+  use std::collections::HashMap;
+
+  let fake = FakeIncus::start("one-off-pull");
+
+  // Pull succeeds, then run executes.
+  let mut req = fake.run(fake.stack("pull_ok"), "web");
+  req.pull = Some(true);
+  let log = super::compose::run(req, &args()).await.unwrap();
+  assert!(log.success, "{log:#?}");
+  assert_eq!(
+    fake.calls(),
+    [
+      "pull_ok: pull --ignore-buildable -- web",
+      "pull_ok: run --rm -- web",
+    ]
+  );
+
+  // Pull fails: run does not execute and no override file is written.
+  fake.set("broken-pull", "");
+  let mut req = fake.run(fake.stack("pull_fail"), "web");
+  req.pull = Some(true);
+  req.env =
+    Some(HashMap::from([(String::from("K"), String::from("V"))]));
+  let log = super::compose::run(req, &args()).await.unwrap();
+  assert!(!log.success, "{log:#?}");
+  assert_eq!(log.stage, "Compose Pull");
+  assert!(fake.calls().is_empty());
+  assert!(!fake.path("run-env-path").exists());
+}
+
+#[tokio::test]
+async fn one_off_run_fails_closed_when_prepare_stack_fails() {
+  let fake = FakeIncus::start("one-off-prepare-fail");
+  let mut stack = fake.stack("prep_fail");
+  // Non-existent files_on_host run_directory with repo/file failure:
+  // Use UI-defined file mode with an unwriteable run_directory (a regular file).
+  let blocker = fake.path("not-a-dir");
+  std::fs::write(&blocker, "x").unwrap();
+  stack.config.files_on_host = false;
+  stack.config.run_directory = blocker.display().to_string();
+  stack.config.file_contents = String::from("services: {}\n");
+  let log = super::compose::run(fake.run(stack, "web"), &args())
+    .await
+    .unwrap();
+  assert!(!log.success, "{log:#?}");
+  assert_eq!(log.stage, "Write Stack");
+  assert!(
+    log
+      .stderr
+      .contains("Failed to write Stack before compose run"),
+    "{log:#?}"
+  );
+  assert!(fake.calls().is_empty());
+}

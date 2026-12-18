@@ -716,6 +716,10 @@ impl Resolve<crate::api::Args> for ComposeRun {
     self,
     args: &crate::api::Args,
   ) -> anyhow::Result<Log> {
+    if crate::incus::enabled() {
+      return crate::incus::compose::run(self, args).await;
+    }
+
     let ComposeRun {
       mut stack,
       repo,

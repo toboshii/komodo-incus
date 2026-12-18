@@ -92,8 +92,8 @@ fn check_supported_by_incus(
     | CommitCorePublicKeyRotation
     | AbortCorePublicKeyRotation => return Ok(()),
     // These have an Incus branch.
-    ComposePull | ComposeUp | ComposeExecution | InspectContainer
-    | PruneImages => {
+    ComposePull | ComposeUp | ComposeExecution | ComposeRun
+    | InspectContainer | PruneImages => {
       return Ok(());
     }
     GetComposeLog
@@ -132,6 +132,7 @@ mod tests {
       ComposeUp,
       ComposeExecution,
       ComposePull,
+      ComposeRun,
       CancelDeploy,
       InspectContainer,
       // Daily on every Server by default: does nothing.
@@ -141,7 +142,6 @@ mod tests {
     }
     for request in [
       RunContainer,
-      ComposeRun,
       StopContainer,
       StopAllContainers,
       RemoveContainer,
