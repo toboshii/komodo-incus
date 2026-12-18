@@ -1926,4 +1926,13 @@ async fn inspect_container_resolves_owned_and_refuses_foreign_and_errors()
   .unwrap_err();
   assert!(format!("{e:#}").contains("it broke"), "{e:#}");
   fake.unset("broken-GET-projects");
+
+  // Corrupt deploy record fails closed (record::all() error branch).
+  fake.set("root/incus/records/broken.json", "{");
+  InspectContainer {
+    name: String::from("my_app-web-1"),
+  }
+  .resolve(&args())
+  .await
+  .unwrap_err();
 }

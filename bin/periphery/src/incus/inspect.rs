@@ -47,11 +47,17 @@ const BASE_IMAGE: &str = "volatile.base_image";
 pub async fn inspect_container(
   name_or_id: &str,
 ) -> anyhow::Result<Container> {
-  if name_or_id.trim().is_empty() {
-    return Err(anyhow!("Container name or ID is required"));
-  }
-  let records = record::all()?;
-  let client = IncusClient::new()?;
+  inspect_container_with(name_or_id, record::all, IncusClient::new)
+    .await
+}
+
+async fn inspect_container_with(
+  name_or_id: &str,
+  load_records: impl FnOnce() -> anyhow::Result<Vec<DeployRecord>>,
+  make_client: impl FnOnce() -> anyhow::Result<IncusClient>,
+) -> anyhow::Result<Container> {
+  let records = load_records()?;
+  let client = make_client()?;
   let (instances, projects) =
     tokio::try_join!(client.all_instances(), client.projects())?;
   resolve_and_convert(name_or_id, &records, &projects, &instances)
@@ -131,7 +137,7 @@ fn convert_instance(
 ) -> Container {
   let config = effective_config(instance);
   let state_enum = convert_state(instance.status_code);
-  let (path, args, entrypoint) = parse_entrypoint(&config);
+  let (path, args) = parse_entrypoint(&config);
   let (port_bindings, exposed_ports) = convert_port_bindings(
     &record.project,
     &instance.name,
@@ -150,9 +156,7 @@ fn convert_instance(
     created: valid_timestamp(&instance.created_at),
     path,
     args,
-    state: Some(convert_container_state(
-      instance, &config, state_enum,
-    )),
+    state: convert_container_state(instance, &config, state_enum),
     image: non_empty(&config, BASE_IMAGE),
     name: Some(name),
     host_config: Some(HostConfig {
@@ -161,7 +165,7 @@ fn convert_instance(
         .and_then(|v| parse_memory_bytes(v)),
       pids_limit: config
         .get("limits.processes")
-        .and_then(|v| parse_non_negative_i64(v)),
+        .and_then(|v| parse_positive_i64(v)),
       binds,
       network_mode: primary_network,
       port_bindings: port_bindings.clone(),
@@ -181,7 +185,6 @@ fn convert_instance(
       healthcheck: convert_healthcheck_config(&config),
       image: non_empty(&config, IMAGE_ALIAS),
       working_dir: non_empty(&config, "oci.cwd"),
-      entrypoint,
       labels: convert_labels(&config),
       ..Default::default()
     }),
@@ -198,22 +201,20 @@ fn convert_container_state(
   instance: &IncusInstance,
   config: &HashMap<String, String>,
   status: ContainerStateStatusEnum,
-) -> ContainerState {
-  let (running, paused, restarting, dead) =
-    if status == ContainerStateStatusEnum::Empty {
-      (None, None, None, None)
-    } else {
-      (
-        Some(matches!(
-          status,
-          ContainerStateStatusEnum::Running
-            | ContainerStateStatusEnum::Paused
-        )),
-        Some(status == ContainerStateStatusEnum::Paused),
-        Some(status == ContainerStateStatusEnum::Restarting),
-        Some(status == ContainerStateStatusEnum::Dead),
-      )
-    };
+) -> Option<ContainerState> {
+  if status == ContainerStateStatusEnum::Empty {
+    return None;
+  }
+
+  let running = Some(matches!(
+    status,
+    ContainerStateStatusEnum::Running
+      | ContainerStateStatusEnum::Paused
+  ));
+  let paused = Some(status == ContainerStateStatusEnum::Paused);
+  let restarting =
+    Some(status == ContainerStateStatusEnum::Restarting);
+  let dead = Some(status == ContainerStateStatusEnum::Dead);
 
   let pid = instance
     .state
@@ -227,21 +228,21 @@ fn convert_container_state(
     .and_then(|s| valid_timestamp(&s.started_at))
     .or_else(|| valid_timestamp(&instance.last_used_at));
 
-  let health = config.contains_key(HEALTH_TEST).then(|| {
-    let health_status = if status == ContainerStateStatusEnum::Running
-    {
-      convert_health(config)
-    } else {
-      HealthStatusEnum::None
-    };
-    ContainerHealth {
-      status: health_status,
+  let has_active_check = parse_healthcheck_test(config)
+    .is_some_and(|test| test.as_slice() != ["NONE"]);
+  let health = (status == ContainerStateStatusEnum::Running
+    && has_active_check)
+    .then(|| convert_health(config))
+    .filter(|s| {
+      !matches!(s, HealthStatusEnum::Empty | HealthStatusEnum::None)
+    })
+    .map(|status| ContainerHealth {
+      status,
       failing_streak: None,
       log: Vec::new(),
-    }
-  });
+    });
 
-  ContainerState {
+  Some(ContainerState {
     status,
     running,
     paused,
@@ -254,24 +255,24 @@ fn convert_container_state(
     started_at,
     finished_at: None,
     health,
-  }
+  })
 }
 
 fn parse_entrypoint(
   config: &HashMap<String, String>,
-) -> (Option<String>, Vec<String>, Vec<String>) {
+) -> (Option<String>, Vec<String>) {
   let Some(raw) = non_empty(config, "oci.entrypoint") else {
-    return (None, Vec::new(), Vec::new());
+    return (None, Vec::new());
   };
   let Some(parts) = shlex::split(&raw) else {
-    return (None, Vec::new(), Vec::new());
+    return (None, Vec::new());
   };
   if parts.is_empty() {
-    return (None, Vec::new(), Vec::new());
+    return (None, Vec::new());
   }
   let path = Some(parts[0].clone());
   let args = parts[1..].to_vec();
-  (path, args, parts)
+  (path, args)
 }
 
 fn convert_user(config: &HashMap<String, String>) -> Option<String> {
@@ -312,13 +313,18 @@ fn convert_labels(
     .collect()
 }
 
+fn parse_healthcheck_test(
+  config: &HashMap<String, String>,
+) -> Option<Vec<String>> {
+  let raw_test = config.get(HEALTH_TEST)?;
+  let test = serde_json::from_str::<Vec<String>>(raw_test).ok()?;
+  (!test.is_empty()).then_some(test)
+}
+
 fn convert_healthcheck_config(
   config: &HashMap<String, String>,
 ) -> Option<HealthConfig> {
-  let raw_test = config.get(HEALTH_TEST)?;
-  let test = serde_json::from_str::<Vec<String>>(raw_test)
-    .ok()
-    .unwrap_or_default();
+  let test = parse_healthcheck_test(config)?;
   Some(HealthConfig {
     test,
     interval: config
@@ -329,7 +335,7 @@ fn convert_healthcheck_config(
       .and_then(|v| parse_go_duration_nanos(v)),
     retries: config
       .get(HEALTH_RETRIES)
-      .and_then(|v| parse_non_negative_i64(v)),
+      .and_then(|v| parse_positive_i64(v)),
     start_period: config
       .get(HEALTH_START_PERIOD)
       .and_then(|v| parse_go_duration_nanos(v)),
@@ -360,11 +366,11 @@ fn convert_restart_policy(
       name: RestartPolicyNameEnum::OnFailure,
       maximum_retry_count: config
         .get(HEALTH_MAX_RETRIES)
-        .and_then(|v| parse_non_negative_i64(v)),
+        .and_then(|v| parse_positive_i64(v)),
     }),
     other => {
       let count = other.strip_prefix("on-failure:")?;
-      let max_retries = parse_non_negative_i64(count)?;
+      let max_retries = parse_positive_i64(count)?;
       Some(RestartPolicy {
         name: RestartPolicyNameEnum::OnFailure,
         maximum_retry_count: Some(max_retries),
@@ -580,11 +586,13 @@ fn non_empty(
 }
 
 fn valid_timestamp(ts: &str) -> Option<String> {
-  parse_timestamp(ts).map(|_| ts.to_string())
+  parse_timestamp(ts)
+    .filter(|&secs| secs > 0)
+    .map(|_| ts.to_string())
 }
 
-fn parse_non_negative_i64(s: &str) -> Option<i64> {
-  s.parse::<i64>().ok().filter(|&n| n >= 0)
+fn parse_positive_i64(s: &str) -> Option<i64> {
+  s.parse::<i64>().ok().filter(|&n| n > 0)
 }
 
 fn parse_incus_bool(s: &str) -> Option<bool> {
@@ -862,7 +870,7 @@ mod tests {
     .unwrap_err();
     assert!(e.to_string().contains("was not found"), "{e}");
 
-    // Mark ktest; sidecars in incus-compose project are still hidden.
+    // Mark ktest; instances in the unowned incus-compose project stay hidden.
     mark_project(&mut projects, "ktest");
     let e = resolve_and_convert(
       "incus-compose-ic-dns",
@@ -873,7 +881,7 @@ mod tests {
     .unwrap_err();
     assert!(e.to_string().contains("was not found"), "{e}");
 
-    // Helper instances inside an owned project are hidden too.
+    // Helper instances (temp and sidecar) inside an owned project are hidden too.
     let mut temp = instances
       .iter()
       .find(|i| i.name == "tick-1")
@@ -891,6 +899,26 @@ mod tests {
     instances.push(temp);
     let e = resolve_and_convert(
       "uuid-temp",
+      &records,
+      &projects,
+      &instances,
+    )
+    .unwrap_err();
+    assert!(e.to_string().contains("was not found"), "{e}");
+
+    let mut sidecar = instances
+      .iter()
+      .find(|i| i.name == "ic-dns")
+      .unwrap()
+      .clone();
+    sidecar.project = String::from("ktest");
+    sidecar.config.insert(
+      String::from("volatile.uuid"),
+      String::from("uuid-sidecar"),
+    );
+    instances.push(sidecar);
+    let e = resolve_and_convert(
+      "uuid-sidecar",
       &records,
       &projects,
       &instances,
@@ -1157,10 +1185,8 @@ mod tests {
     let cfg = c.config.as_ref().unwrap();
     assert_eq!(cfg.user.as_deref(), Some("1000:1000"));
     assert_eq!(cfg.working_dir.as_deref(), Some("/srv/app"));
-    assert_eq!(
-      cfg.entrypoint,
-      ["/usr/local/bin/api", "--port", "8080", "--verbose"]
-    );
+    assert!(cfg.entrypoint.is_empty());
+    assert!(cfg.cmd.is_empty());
     assert_eq!(cfg.env, ["FROM_PROFILE=1", "OVERRIDE=new"]);
     assert_eq!(cfg.exposed_ports, ["80/tcp"]);
     assert_eq!(
@@ -1317,27 +1343,12 @@ mod tests {
     assert_eq!(c.path, None);
     assert!(c.args.is_empty());
 
-    let state = c.state.as_ref().unwrap();
-    assert_eq!(state.status, ContainerStateStatusEnum::Empty);
-    assert_eq!(state.running, None);
-    assert_eq!(state.paused, None);
-    assert_eq!(state.restarting, None);
-    assert_eq!(state.dead, None);
-    assert_eq!(state.pid, None);
-    assert_eq!(state.started_at, None);
-    assert_eq!(
-      state.health.as_ref().unwrap().status,
-      HealthStatusEnum::None
-    );
+    assert_eq!(c.state, None);
 
     let cfg = c.config.as_ref().unwrap();
     assert!(cfg.entrypoint.is_empty());
-    let hc = cfg.healthcheck.as_ref().unwrap();
-    assert!(hc.test.is_empty());
-    assert_eq!(hc.interval, None);
-    assert_eq!(hc.timeout, None);
-    assert_eq!(hc.retries, None);
-    assert_eq!(hc.start_period, None);
+    assert!(cfg.cmd.is_empty());
+    assert_eq!(cfg.healthcheck, None);
 
     let host = c.host_config.as_ref().unwrap();
     assert_eq!(host.memory, None);
@@ -1591,5 +1602,385 @@ mod tests {
     assert_eq!(c.mounts.len(), 1);
     assert_eq!(c.mounts[0].rw, Some(true));
     assert_eq!(host.binds, ["/srv/cache:/var/cache"]);
+  }
+
+  fn test_dev(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+    pairs
+      .iter()
+      .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+      .collect()
+  }
+
+  fn test_inst(
+    status_code: u32,
+    config: &[(&str, &str)],
+    devices: Vec<(&str, HashMap<String, String>)>,
+  ) -> IncusInstance {
+    IncusInstance {
+      name: String::from("web-1"),
+      project: String::from("app"),
+      status_code,
+      config: test_dev(config),
+      expanded_devices: devices
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect(),
+      ..Default::default()
+    }
+  }
+
+  #[test]
+  fn m1_unknown_state_and_unknown_health_are_unset_not_blank() {
+    let unknown_state = test_inst(999, &[], vec![]);
+    let c = convert_instance(
+      &record("app"),
+      &unknown_state,
+      String::from("app-web-1"),
+    );
+    assert_eq!(c.state, None);
+
+    let unknown_health = test_inst(
+      103,
+      &[
+        (HEALTH_TEST, r#"["CMD","true"]"#),
+        ("user.healthcheck.status", "unknown"),
+      ],
+      vec![],
+    );
+    let c = convert_instance(
+      &record("app"),
+      &unknown_health,
+      String::from("app-web-1"),
+    );
+    assert_eq!(c.state.unwrap().health, None);
+  }
+
+  #[test]
+  fn m2_oci_entrypoint_fills_path_and_args_leaving_config_entrypoint_and_cmd_empty()
+   {
+    let inst = test_inst(
+      103,
+      &[(
+        "oci.entrypoint",
+        "/docker-entrypoint.sh nginx -g 'daemon off;'",
+      )],
+      vec![],
+    );
+    let c = convert_instance(
+      &record("app"),
+      &inst,
+      String::from("app-web-1"),
+    );
+    assert_eq!(c.path.as_deref(), Some("/docker-entrypoint.sh"));
+    assert_eq!(c.args, ["nginx", "-g", "daemon off;"]);
+    let cfg = c.config.unwrap();
+    assert!(cfg.entrypoint.is_empty());
+    assert!(cfg.cmd.is_empty());
+  }
+
+  #[test]
+  fn m3_never_started_instance_with_epoch_last_used_has_no_started_at()
+   {
+    let mut inst = test_inst(102, &[], vec![]);
+    inst.last_used_at = String::from("1970-01-01T00:00:00Z");
+    inst.state = Some(IncusInstanceState {
+      pid: 0,
+      started_at: String::from("0001-01-01T00:00:00Z"),
+      network: HashMap::new(),
+    });
+    let c = convert_instance(
+      &record("app"),
+      &inst,
+      String::from("app-web-1"),
+    );
+    let state = c.state.unwrap();
+    assert_eq!(state.started_at, None);
+    assert_eq!(state.pid, None);
+  }
+
+  #[test]
+  fn l1_stopped_container_with_healthcheck_reports_no_health_state() {
+    let inst = test_inst(
+      102,
+      &[
+        (HEALTH_TEST, r#"["CMD","true"]"#),
+        ("user.healthcheck.status", "stopped"),
+      ],
+      vec![],
+    );
+    let c = convert_instance(
+      &record("app"),
+      &inst,
+      String::from("app-web-1"),
+    );
+    assert_eq!(c.state.unwrap().health, None);
+    assert_eq!(
+      c.config.unwrap().healthcheck.unwrap().test,
+      ["CMD", "true"]
+    );
+  }
+
+  #[test]
+  fn l2_restart_only_none_healthcheck_reports_no_health_state() {
+    let inst = test_inst(
+      103,
+      &[
+        (HEALTH_TEST, r#"["NONE"]"#),
+        ("user.healthcheck.status", "healthy"),
+      ],
+      vec![],
+    );
+    let c = convert_instance(
+      &record("app"),
+      &inst,
+      String::from("app-web-1"),
+    );
+    assert_eq!(c.state.unwrap().health, None);
+    assert_eq!(c.config.unwrap().healthcheck.unwrap().test, ["NONE"]);
+  }
+
+  #[test]
+  fn l3_invalid_or_empty_healthcheck_test_is_unset() {
+    for raw in ["CMD true", "not json", "[]"] {
+      let inst = test_inst(
+        103,
+        &[(HEALTH_TEST, raw), ("user.healthcheck.status", "healthy")],
+        vec![],
+      );
+      let c = convert_instance(
+        &record("app"),
+        &inst,
+        String::from("app-web-1"),
+      );
+      assert_eq!(c.config.unwrap().healthcheck, None, "{raw:?}");
+      assert_eq!(c.state.unwrap().health, None, "{raw:?}");
+    }
+  }
+
+  #[test]
+  fn l4_zero_retries_and_zero_processes_limit_are_unset() {
+    let inst = test_inst(
+      103,
+      &[
+        (HEALTH_TEST, r#"["CMD","true"]"#),
+        (HEALTH_RETRIES, "0"),
+        ("limits.processes", "0"),
+      ],
+      vec![],
+    );
+    let c = convert_instance(
+      &record("app"),
+      &inst,
+      String::from("app-web-1"),
+    );
+    assert_eq!(c.config.unwrap().healthcheck.unwrap().retries, None);
+    assert_eq!(c.host_config.unwrap().pids_limit, None);
+  }
+
+  #[test]
+  fn m4_covers_ports_blank_entrypoint_env_sort_devices_nic_bools_durations_and_sizes()
+   {
+    // NetworkSettings.ports matches HostConfig.port_bindings.
+    let c = convert_instance(
+      &record("app"),
+      &test_inst(
+        103,
+        &[],
+        vec![(
+          "p",
+          test_dev(&[
+            ("type", "proxy"),
+            ("listen", "tcp:0.0.0.0:8080"),
+            ("connect", "tcp:127.0.0.1:80"),
+          ]),
+        )],
+      ),
+      String::from("app-web-1"),
+    );
+    let ports = &c.network_settings.unwrap().ports;
+    assert_eq!(ports, &c.host_config.unwrap().port_bindings);
+    assert!(ports.contains_key("80/tcp"));
+
+    // Whitespace-only oci.entrypoint is unset, not a panic.
+    let c = convert_instance(
+      &record("app"),
+      &test_inst(103, &[("oci.entrypoint", "   ")], vec![]),
+      String::from("app-web-1"),
+    );
+    assert_eq!(c.path, None);
+    assert!(c.args.is_empty());
+    let cfg = c.config.unwrap();
+    assert!(cfg.entrypoint.is_empty());
+    assert!(cfg.cmd.is_empty());
+
+    // Env is deterministically sorted across many keys.
+    let keys: Vec<(String, String)> = (0..30)
+      .map(|n| (format!("environment.V{n:02}"), n.to_string()))
+      .collect();
+    let refs: Vec<(&str, &str)> =
+      keys.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let env = convert_instance(
+      &record("app"),
+      &test_inst(103, &refs, vec![]),
+      String::from("app-web-1"),
+    )
+    .config
+    .unwrap()
+    .env;
+    let mut sorted = env.clone();
+    sorted.sort();
+    assert_eq!(env, sorted);
+
+    // Unknown proxy protocol is skipped.
+    let c = convert_instance(
+      &record("app"),
+      &test_inst(
+        103,
+        &[],
+        vec![(
+          "p",
+          test_dev(&[
+            ("type", "proxy"),
+            ("listen", "sctp:0.0.0.0:9000"),
+            ("connect", "sctp:127.0.0.1:9000"),
+          ]),
+        )],
+      ),
+      String::from("app-web-1"),
+    );
+    assert!(c.host_config.unwrap().port_bindings.is_empty());
+
+    // Non-disk device with path is not a mount; non-nic with network is not a network.
+    let c = convert_instance(
+      &record("app"),
+      &test_inst(
+        103,
+        &[],
+        vec![
+          (
+            "fuse",
+            test_dev(&[
+              ("type", "unix-char"),
+              ("path", "/dev/fuse"),
+              ("source", "/dev/fuse"),
+            ]),
+          ),
+          ("x", test_dev(&[("type", "proxy"), ("network", "netx")])),
+        ],
+      ),
+      String::from("app-web-1"),
+    );
+    assert!(c.mounts.is_empty());
+    assert!(c.network_settings.unwrap().networks.is_empty());
+
+    // Runtime NIC lookup uses interface `name` over device key, and bounds prefix.
+    let mut i = test_inst(
+      103,
+      &[],
+      vec![(
+        "eth0",
+        test_dev(&[
+          ("type", "nic"),
+          ("network", "n"),
+          ("name", "enp5s0"),
+        ]),
+      )],
+    );
+    i.state = Some(IncusInstanceState {
+      network: HashMap::from([(
+        String::from("enp5s0"),
+        IncusInstanceNetwork {
+          hwaddr: String::new(),
+          addresses: vec![IncusInstanceNetworkAddress {
+            family: String::from("inet"),
+            address: String::from("10.9.9.9"),
+            netmask: String::from("99"),
+            scope: String::from("global"),
+          }],
+        },
+      )]),
+      ..Default::default()
+    });
+    let n = &convert_instance(
+      &record("app"),
+      &i,
+      String::from("app-web-1"),
+    )
+    .network_settings
+    .unwrap()
+    .networks["n"];
+    assert_eq!(n.ip_address.as_deref(), Some("10.9.9.9"));
+    assert_eq!(n.ip_prefix_len, None);
+
+    // Static IPv4 address without CIDR prefix keeps IP and leaves prefix None.
+    let c = convert_instance(
+      &record("app"),
+      &test_inst(
+        103,
+        &[],
+        vec![(
+          "eth0",
+          test_dev(&[
+            ("type", "nic"),
+            ("network", "n"),
+            ("ipv4.address", "10.0.0.5"),
+          ]),
+        )],
+      ),
+      String::from("app-web-1"),
+    );
+    let n = &c.network_settings.unwrap().networks["n"];
+    assert_eq!(n.ip_address.as_deref(), Some("10.0.0.5"));
+    assert_eq!(n.ip_prefix_len, None);
+
+    // Incus boolean spellings and case insensitivity.
+    for t in ["TRUE", "1", "yes", "On"] {
+      assert_eq!(parse_incus_bool(t), Some(true), "{t}");
+    }
+    for f in ["False", "0", "no", "OFF"] {
+      assert_eq!(parse_incus_bool(f), Some(false), "{f}");
+    }
+
+    // Duration edge cases: trailing garbage, Greek mu, i64 overflow.
+    assert_eq!(parse_go_duration_nanos("5ss"), None);
+    assert_eq!(parse_go_duration_nanos("10μs"), Some(10_000));
+    assert_eq!(parse_go_duration_nanos("3000000h"), None);
+
+    // Memory units (TiB, TB, PiB, PB) and i64 overflow.
+    assert_eq!(parse_memory_bytes("1TiB"), Some(1i64 << 40));
+    assert_eq!(parse_memory_bytes("1TB"), Some(1_000_000_000_000));
+    assert_eq!(parse_memory_bytes("1PiB"), Some(1i64 << 50));
+    assert_eq!(
+      parse_memory_bytes("1PB"),
+      Some(1_000_000_000_000_000)
+    );
+    assert_eq!(parse_memory_bytes("9223372036854775808"), None);
+  }
+
+  #[tokio::test]
+  async fn m4_propagates_record_and_client_setup_errors() {
+    let err = inspect_container_with(
+      "app-web-1",
+      || Err(anyhow!("records dir unreadable")),
+      || panic!("client should not be created after record error"),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+      err.to_string().contains("records dir unreadable"),
+      "{err}"
+    );
+
+    let err = inspect_container_with(
+      "app-web-1",
+      || Ok(Vec::new()),
+      || Err(anyhow!("incus client init failed")),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+      err.to_string().contains("incus client init failed"),
+      "{err}"
+    );
   }
 }
