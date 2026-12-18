@@ -1117,6 +1117,40 @@ async fn h1a_bridge_project_creation_and_ovn_refusal() {
   );
   assert!(!fake.path("projects/ovn-incusos").exists());
   assert!(fake.record("ovn-incusos").is_none());
+
+  // N2: When the OVN probe (POST /1.0/networks) returns an error (e.g. 500),
+  // up and pull must fail closed with a clear message, creating neither
+  // project nor record.
+  fake.set("broken-POST-networks", "");
+  let res = deploy(&fake, fake.stack("ovn_probe_err"), &[]).await;
+  assert!(!res.deployed);
+  failed(
+    &res.logs,
+    "Write Deploy Record",
+    "Failed to probe OVN support",
+  );
+  assert!(!fake.path("projects/ovn-probe-err").exists());
+  assert!(fake.record("ovn-probe-err").is_none());
+  let res =
+    pull(fake.pull(fake.stack("ovn_probe_err_pull")), &args())
+      .await
+      .unwrap();
+  failed(&res.logs, "Compose Pull", "Failed to probe OVN support");
+  assert!(!fake.path("projects/ovn-probe-err-pull").exists());
+  assert!(fake.record("ovn-probe-err-pull").is_none());
+  fake.unset("broken-POST-networks");
+
+  // On a bridge-only IncusOS host where POST /1.0/networks returns 400
+  // ("OVN is not configured"), deploy succeeds.
+  fake.unset("ovn-supported");
+  ok(&deploy(&fake, fake.stack("br_incusos"), &[]).await);
+  assert!(
+    fake
+      .project_config("br-incusos")
+      .get("features.networks")
+      .is_none()
+  );
+  fake.set("ovn-supported", "");
   fake.unset("incus-os");
 
   // Fallback OVN probe on non-IncusOS when br-int exists refuses deploy
@@ -1157,8 +1191,8 @@ async fn h1a_bridge_project_creation_and_ovn_refusal() {
   );
   fake.unset("broken-DELETE-networks");
 
-  // A failed /os/1.0 request (e.g. 500) must NOT count as "not IncusOS":
-  // it falls through to the OVN probe even without br-int.
+  // A failed /os/1.0 request (e.g. 500) must fail closed, not count as
+  // "not IncusOS".
   fake.set(
     "networks.json",
     r#"[{"name":"incusbr0","managed":true,"project":"default","type":"bridge","status":"Created","config":{}}]"#,
@@ -1171,20 +1205,23 @@ async fn h1a_bridge_project_creation_and_ovn_refusal() {
   failed(
     &res.logs,
     "Write Deploy Record",
-    "OVN networks are not supported",
+    "Failed to probe OVN support",
   );
+  assert!(!fake.path("projects/ovn-os-err").exists());
+  assert!(fake.record("ovn-os-err").is_none());
   fake.unset("broken-GET-os");
 
-  // A failed network list must NOT mean "no OVN": probe_ovn falls
-  // through to the POST /1.0/networks probe and refuses.
+  // A failed network list must fail closed, not count as "no OVN".
   fake.set("broken-GET-networks", "");
   let res = deploy(&fake, fake.stack("ovn_net_err"), &[]).await;
   assert!(!res.deployed);
   failed(
     &res.logs,
     "Write Deploy Record",
-    "OVN networks are not supported",
+    "Failed to probe OVN support",
   );
+  assert!(!fake.path("projects/ovn-net-err").exists());
+  assert!(fake.record("ovn-net-err").is_none());
   fake.unset("broken-GET-networks");
 
   // A failed server request (GET /1.0) must fail closed, not act as no OVN.
@@ -1249,6 +1286,10 @@ async fn h1b_two_first_deploys_of_same_incus_name_do_not_lock_out_winner()
 
   // Wait until the first deploy is inside POST /1.0/projects.
   while !fake.path("in-POST-projects").exists() {
+    assert!(
+      !first.is_finished(),
+      "first deploy finished before POST /1.0/projects"
+    );
     tokio::time::sleep(std::time::Duration::from_millis(5)).await;
   }
 
@@ -1301,6 +1342,10 @@ async fn la_down_forget_takes_project_lock_during_first_deploy() {
   });
 
   while !fake.path("in-POST-projects").exists() {
+    assert!(
+      !first.is_finished(),
+      "first deploy finished before POST /1.0/projects"
+    );
     tokio::time::sleep(std::time::Duration::from_millis(5)).await;
   }
 
@@ -1538,6 +1583,73 @@ services: {}
       "x-incus-compose.network.driver",
       "secret_mdrv",
     ),
+    // N1: nested merge keys (two-level anchors, inline, merge list,
+    // inside x-incus-compose, inside network).
+    (
+      "r5_nested_anchor",
+      "x-a: &a
+  x-incus:
+    user.a: secret_nested_anchor
+x-b: &b
+  <<: *a
+<<: *b
+services: {}
+",
+      "x-incus",
+      "secret_nested_anchor",
+    ),
+    (
+      "r5_nested_inline",
+      "<<:
+  <<:
+    x-incus:
+      user.a: secret_nested_inline
+services: {}
+",
+      "x-incus",
+      "secret_nested_inline",
+    ),
+    (
+      "r5_nested_list",
+      "x-a: &a
+  x-incus:
+    user.a: secret_nested_list
+x-b: &b
+  <<: [*a]
+<<: [*b]
+services: {}
+",
+      "x-incus",
+      "secret_nested_list",
+    ),
+    (
+      "r5_nested_ic_drv",
+      "x-a: &a
+  network:
+    driver: ovn
+x-b: &b
+  <<: *a
+services: {}
+x-incus-compose:
+  <<: *b
+",
+      "x-incus-compose.network.driver",
+      "ovn",
+    ),
+    (
+      "r5_nested_net_drv",
+      "x-a: &a
+  driver: ovn
+x-b: &b
+  <<: *a
+services: {}
+x-incus-compose:
+  network:
+    <<: *b
+",
+      "x-incus-compose.network.driver",
+      "ovn",
+    ),
   ] {
     let stack = stack_with_compose(project, yaml);
     let incus_name =
@@ -1600,4 +1712,82 @@ services: {}
     !res.logs.last().unwrap().stderr.contains("secret_override")
   );
   fake.unset("app/compose.incus.yaml");
+}
+
+#[tokio::test]
+async fn r5_config_dir_and_unreadable_files_refused_by_up_and_pull() {
+  let fake = FakeIncus::start("r5-cfg-unreadable");
+  let conf = fake.path("ic-conf");
+  std::fs::create_dir_all(&conf).unwrap();
+  fake.set_incus_compose_config_dir(Some(&conf));
+
+  // N3(a): up (full and partial) and pull read local_pre.yaml from
+  // INCUS_COMPOSE_CONFIG_DIR and refuse before creating project/record.
+  std::fs::write(
+    conf.join("local_pre.yaml"),
+    "x-incus:\n  user.secret: secret_pre\n",
+  )
+  .unwrap();
+  let stack = fake.stack("r5_pre");
+  let res = deploy(&fake, stack.clone(), &[]).await;
+  assert!(!res.deployed);
+  failed(&res.logs, "Parse Compose Services", "local_pre.yaml");
+  assert!(!res.logs.last().unwrap().stderr.contains("secret_pre"));
+  assert!(!fake.path("projects/r5-pre").exists());
+  assert!(fake.record("r5-pre").is_none());
+
+  let res = deploy(&fake, stack.clone(), &["web"]).await;
+  assert!(!res.deployed);
+  failed(&res.logs, "Parse Compose Services", "local_pre.yaml");
+  assert!(!fake.path("projects/r5-pre").exists());
+  assert!(fake.record("r5-pre").is_none());
+
+  let res = pull(fake.pull(stack), &args()).await.unwrap();
+  failed(&res.logs, "Compose Pull", "local_pre.yaml");
+  assert!(!res.logs.last().unwrap().stderr.contains("secret_pre"));
+  assert!(!fake.path("projects/r5-pre").exists());
+  assert!(fake.record("r5-pre").is_none());
+  std::fs::remove_file(conf.join("local_pre.yaml")).unwrap();
+
+  // N3(a): local_post.yaml with network driver is also refused by up and pull.
+  std::fs::write(
+    conf.join("local_post.yaml"),
+    "x-incus-compose:\n  network-driver: secret_post\n",
+  )
+  .unwrap();
+  let stack = fake.stack("r5_post");
+  let res = deploy(&fake, stack.clone(), &[]).await;
+  assert!(!res.deployed);
+  failed(&res.logs, "Parse Compose Services", "local_post.yaml");
+  assert!(!res.logs.last().unwrap().stderr.contains("secret_post"));
+  assert!(!fake.path("projects/r5-post").exists());
+  assert!(fake.record("r5-post").is_none());
+
+  let res = pull(fake.pull(stack), &args()).await.unwrap();
+  failed(&res.logs, "Compose Pull", "local_post.yaml");
+  assert!(!res.logs.last().unwrap().stderr.contains("secret_post"));
+  assert!(!fake.path("projects/r5-post").exists());
+  assert!(fake.record("r5-post").is_none());
+  std::fs::remove_file(conf.join("local_post.yaml")).unwrap();
+  fake.set_incus_compose_config_dir(None);
+
+  // N3(b): an unreadable override file is not silently ignored by up or pull.
+  let stack = fake.stack("r5_unreadable");
+  std::fs::create_dir_all(fake.path("app/compose.incus.yaml"))
+    .unwrap();
+  let res = deploy(&fake, stack.clone(), &[]).await;
+  assert!(!res.deployed);
+  failed(
+    &res.logs,
+    "Parse Compose Services",
+    "Failed to read compose file",
+  );
+  assert!(!fake.path("projects/r5-unreadable").exists());
+  assert!(fake.record("r5-unreadable").is_none());
+
+  let res = pull(fake.pull(stack), &args()).await.unwrap();
+  failed(&res.logs, "Compose Pull", "Failed to read compose file");
+  assert!(!fake.path("projects/r5-unreadable").exists());
+  assert!(fake.record("r5-unreadable").is_none());
+  std::fs::remove_dir(fake.path("app/compose.incus.yaml")).unwrap();
 }

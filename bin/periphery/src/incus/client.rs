@@ -114,51 +114,77 @@ impl IncusClient {
   }
 
   /// Whether the server supports OVN networks, matching incus-compose's
-  /// `probeOVN`.
-  pub async fn probe_ovn(&self, server: &IncusServer) -> bool {
+  /// `probeOVN`, but failing closed on probe errors.
+  pub async fn probe_ovn(
+    &self,
+    server: &IncusServer,
+  ) -> anyhow::Result<bool> {
     if !server.has_incus_75() {
-      return false;
+      return Ok(false);
     }
-    if let Ok(networks) = self.all_networks().await {
-      if networks
-        .iter()
-        .any(|n| n.network_type == "ovn" && n.status == "Created")
-      {
-        return true;
-      }
-      if matches!(self.is_incus_os().await, Ok(false)) {
-        let bridge = server
-          .config
-          .get("network.ovn.integration_bridge")
-          .and_then(|v| v.as_str())
-          .filter(|s| !s.is_empty())
-          .unwrap_or("br-int");
-        if !networks.iter().any(|n| n.name == bridge) {
-          return false;
-        }
+    let networks = self
+      .all_networks()
+      .await
+      .context("Failed to probe OVN support on Incus host")?;
+    if networks
+      .iter()
+      .any(|n| n.network_type == "ovn" && n.status == "Created")
+    {
+      return Ok(true);
+    }
+    if !self
+      .is_incus_os()
+      .await
+      .context("Failed to probe OVN support on Incus host")?
+    {
+      let bridge = server
+        .config
+        .get("network.ovn.integration_bridge")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("br-int");
+      if !networks.iter().any(|n| n.name == bridge) {
+        return Ok(false);
       }
     }
     let suffix = uuid::Uuid::new_v4().simple().to_string();
     let probe_name = format!("ic-probe-{}", &suffix[..6]);
-    let created = self
-      .request::<serde_json::Value>(
+    let response = self
+      .0
+      .request(
         Method::POST,
-        "/1.0/networks?project=default",
-        Some(serde_json::json!({
-          "name": probe_name,
-          "type": "ovn",
-          "config": {
-            "network": "none",
-          },
-        })),
+        "http://incus/1.0/networks?project=default",
       )
+      .json(&serde_json::json!({
+        "name": probe_name,
+        "type": "ovn",
+        "config": {
+          "network": "none",
+        },
+      }))
+      .send()
       .await
-      .ok()
-      .flatten()
-      .is_some();
-    if !created {
-      return false;
+      .with_context(|| {
+        format!(
+          "Failed to probe OVN support: could not reach Incus at {}",
+          config().incus_socket.display()
+        )
+      })?;
+    let status = response.status();
+    if status == StatusCode::BAD_REQUEST {
+      return Ok(false);
     }
+    if !status.is_success() {
+      return Err(anyhow!(
+        "Failed to probe OVN support on Incus host: POST /1.0/networks ({status})"
+      ));
+    }
+    let body = response
+      .bytes()
+      .await
+      .context("Failed to read the Incus OVN probe response")?;
+    parse_response::<serde_json::Value>(&body)
+      .context("Failed to probe OVN support on Incus host")?;
     if let Err(e) = self
       .request::<serde_json::Value>(
         Method::DELETE,
@@ -175,7 +201,7 @@ impl IncusClient {
         "Failed to delete OVN probe network | {e:#}"
       );
     }
-    true
+    Ok(true)
   }
 
   /// The networks visible in one project.

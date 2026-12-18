@@ -181,7 +181,7 @@ fn project_lock(path: &Path) -> Arc<tokio::sync::Mutex<()>> {
 /// affected.
 async fn refuse_ovn_host(client: &IncusClient) -> anyhow::Result<()> {
   let server = client.server().await?;
-  if server.has_incus_75() && client.probe_ovn(&server).await {
+  if client.probe_ovn(&server).await? {
     return Err(anyhow!(
       "OVN networks are not supported yet on an Incus Server (this host would create the project with features.networks=true). See issue #13."
     ));

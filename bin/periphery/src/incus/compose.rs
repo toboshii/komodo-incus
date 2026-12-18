@@ -421,8 +421,13 @@ fn check_compose_files(files: &ComposeFiles) -> anyhow::Result<()> {
 }
 
 fn incus_compose_config_dir() -> Option<PathBuf> {
+  #[cfg(test)]
+  let config_dir = super::fake::incus_compose_config_dir()
+    .or_else(|| std::env::var_os("INCUS_COMPOSE_CONFIG_DIR"));
+  #[cfg(not(test))]
+  let config_dir = std::env::var_os("INCUS_COMPOSE_CONFIG_DIR");
   incus_compose_config_dir_from(
-    std::env::var_os("INCUS_COMPOSE_CONFIG_DIR"),
+    config_dir,
     std::env::var_os("XDG_CONFIG_HOME"),
     std::env::var_os("HOME"),
   )
@@ -498,14 +503,51 @@ fn check_compose_yaml(
           "In compose file {path:?}: failed to parse compose YAML"
         )
       })?;
+    resolve_merges(path, &mut doc)?;
+    check_compose_doc(path, &doc)?;
+  }
+  Ok(())
+}
+
+/// Resolves YAML merge keys (`<<`) repeatedly until none remain at
+/// any nesting level, or fails closed if a `<<` key still remains.
+fn resolve_merges(
+  path: &str,
+  doc: &mut serde_yaml_ng::Value,
+) -> anyhow::Result<()> {
+  const MAX_MERGE_PASSES: usize = 4;
+  for _ in 0..MAX_MERGE_PASSES {
+    if !has_merge_key(doc) {
+      return Ok(());
+    }
     doc.apply_merge().map_err(|_| {
       anyhow!(
         "In compose file {path:?}: failed to resolve YAML merge keys"
       )
     })?;
-    check_compose_doc(path, &doc)?;
+  }
+  if has_merge_key(doc) {
+    return Err(anyhow!(
+      "In compose file {path:?}: failed to resolve YAML merge keys"
+    ));
   }
   Ok(())
+}
+
+fn has_merge_key(val: &serde_yaml_ng::Value) -> bool {
+  match val {
+    serde_yaml_ng::Value::Mapping(map) => map.iter().any(|(k, v)| {
+      matches!(k, serde_yaml_ng::Value::String(s) if s == "<<")
+        || has_merge_key(v)
+    }),
+    serde_yaml_ng::Value::Sequence(seq) => {
+      seq.iter().any(has_merge_key)
+    }
+    serde_yaml_ng::Value::Tagged(tagged) => {
+      has_merge_key(&tagged.value)
+    }
+    _ => false,
+  }
 }
 
 fn check_compose_doc(
@@ -1518,6 +1560,28 @@ mod tests {
     let e =
       check_compose_files_with(&files, Some(&conf)).unwrap_err();
     assert!(e.to_string().contains("local_pre.yaml"), "{e}");
+    std::fs::remove_dir(conf.join("local_pre.yaml")).unwrap();
+
+    // N3(b): unreadable override file (compose.incus.yaml) fails closed.
+    let override_path = dir.join("compose.incus.yaml");
+    std::fs::create_dir_all(&override_path).unwrap();
+    let e = check_compose_files_with(&files, None).unwrap_err();
+    assert!(
+      e.to_string().contains("Failed to read compose file"),
+      "{e}"
+    );
+    assert!(e.to_string().contains("compose.incus.yaml"), "{e}");
+    std::fs::remove_dir(&override_path).unwrap();
+
+    // N3(b): unreadable compose file fails closed.
+    std::fs::remove_file(&compose).unwrap();
+    std::fs::create_dir_all(&compose).unwrap();
+    let e = check_compose_files_with(&files, None).unwrap_err();
+    assert!(
+      e.to_string().contains("Failed to read compose file"),
+      "{e}"
+    );
+    assert!(e.to_string().contains("compose.yaml"), "{e}");
   }
 
   #[test]
@@ -1617,6 +1681,45 @@ mod tests {
         "key 'X-Incus-Compose.Network.Driver'",
         "secret_nested_merge",
       ),
+      // N1: two-level merge nesting through anchors, inline, merge lists,
+      // and inside x-incus-compose / network.
+      (
+        "x-a: &a\n  x-incus:\n    user.a: secret_two_level\nx-b: &b\n  <<: *a\n<<: *b\nservices: {}\n",
+        "key 'x-incus'",
+        "secret_two_level",
+      ),
+      (
+        "<<:\n  <<:\n    x-incus:\n      user.a: secret_inline_nested\nservices: {}\n",
+        "key 'x-incus'",
+        "secret_inline_nested",
+      ),
+      (
+        "x-a: &a\n  x-incus:\n    user.a: secret_list_nested\nx-b: &b\n  <<: [*a]\n<<: [*b]\nservices: {}\n",
+        "key 'x-incus'",
+        "secret_list_nested",
+      ),
+      (
+        "x-a: &a\n  network:\n    driver: ovn\nx-b: &b\n  <<: *a\nservices: {}\nx-incus-compose:\n  <<: *b\n",
+        "key 'x-incus-compose.network.driver'",
+        "ovn",
+      ),
+      (
+        "x-a: &a\n  driver: ovn\nx-b: &b\n  <<: *a\nservices: {}\nx-incus-compose:\n  network:\n    <<: *b\n",
+        "key 'x-incus-compose.network.driver'",
+        "ovn",
+      ),
+      // Merge key inside a sequence with invalid target fails closed.
+      (
+        "services:\n  - <<: 12345\n",
+        "failed to resolve YAML merge keys",
+        "12345",
+      ),
+      // Merge key inside a tagged mapping with invalid target fails closed.
+      (
+        "services: !tag\n  <<: 12345\n",
+        "failed to resolve YAML merge keys",
+        "12345",
+      ),
       (
         "services: {}\nx-incus-compose: secret_ic_scalar\n",
         "key 'x-incus-compose'",
@@ -1663,5 +1766,20 @@ mod tests {
         "leaked {forbidden_val:?} in {msg}"
       );
     }
+
+    // Merge nesting deeper than MAX_MERGE_PASSES resolves fails closed.
+    let deep = format!(
+      "{}x-incus: {{user.a: secret_deep}}{}\n",
+      "<<: {".repeat(20),
+      "}".repeat(20)
+    );
+    let e = check_compose_yaml("compose.yaml", &deep).unwrap_err();
+    let msg = e.to_string();
+    assert!(msg.contains("compose.yaml"), "{msg}");
+    assert!(
+      msg.contains("failed to resolve YAML merge keys"),
+      "{msg}"
+    );
+    assert!(!msg.contains("secret_deep"), "{msg}");
   }
 }

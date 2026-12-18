@@ -3,7 +3,12 @@
 //! work on the same files in a directory of the test, so a command
 //! changes what the API answers.
 
-use std::{cell::Cell, path::Path, sync::Arc};
+use std::{
+  cell::{Cell, RefCell},
+  ffi::OsString,
+  path::Path,
+  sync::Arc,
+};
 
 use axum::{
   Router,
@@ -26,10 +31,16 @@ thread_local! {
   // `#[tokio::test]` runs the whole test on its own thread.
   static CONFIG: Cell<Option<&'static PeripheryConfig>> =
     const { Cell::new(None) };
+  static INCUS_COMPOSE_CONFIG_DIR: RefCell<Option<OsString>> =
+    const { RefCell::new(None) };
 }
 
 pub fn config() -> Option<&'static PeripheryConfig> {
   CONFIG.get()
+}
+
+pub fn incus_compose_config_dir() -> Option<OsString> {
+  INCUS_COMPOSE_CONFIG_DIR.with(|dir| dir.borrow().clone())
 }
 
 pub struct FakeIncus {
@@ -39,6 +50,7 @@ pub struct FakeIncus {
 impl Drop for FakeIncus {
   fn drop(&mut self) {
     CONFIG.set(None);
+    INCUS_COMPOSE_CONFIG_DIR.with(|dir| *dir.borrow_mut() = None);
   }
 }
 
@@ -107,6 +119,12 @@ impl FakeIncus {
 
   pub fn unset(&self, name: &str) {
     std::fs::remove_file(self.dir.join(name)).unwrap();
+  }
+
+  pub fn set_incus_compose_config_dir(&self, path: Option<&Path>) {
+    INCUS_COMPOSE_CONFIG_DIR.with(|dir| {
+      *dir.borrow_mut() = path.map(|p| p.as_os_str().to_os_string());
+    });
   }
 
   /// The incus-compose commands which ran since the last call,
