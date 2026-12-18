@@ -1791,3 +1791,148 @@ async fn r5_config_dir_and_unreadable_files_refused_by_up_and_pull() {
   assert!(fake.record("r5-unreadable").is_none());
   std::fs::remove_dir(fake.path("app/compose.incus.yaml")).unwrap();
 }
+
+#[tokio::test]
+async fn inspect_container_resolves_owned_and_refuses_foreign_and_errors()
+ {
+  use komodo_client::entities::docker::container::ContainerStateStatusEnum;
+  use periphery_client::api::container::InspectContainer;
+
+  let fake = FakeIncus::start("inspect-flow");
+  let res = deploy(&fake, fake.stack("my_app"), &[]).await;
+  ok(&res);
+
+  // Give web-1 full metadata (UUID, image, env, labels, mounts, network, state).
+  fake.set(
+    "instances/my-app/web-1",
+    &json!({
+      "name": "web-1",
+      "project": "my-app",
+      "status": "Running",
+      "status_code": 103,
+      "created_at": "2026-12-17T07:38:11.5Z",
+      "config": {
+        "volatile.uuid": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+        "volatile.base_image": "deadbeef",
+        "user.image_alias": "nginx:alpine",
+        "user.label.incus-compose.service": "web",
+        "user.label.app": "frontend",
+        "environment.PORT": "8080",
+        "oci.entrypoint": "nginx -g 'daemon off;'",
+        "limits.memory": "256MiB",
+      },
+      "expanded_devices": {
+        "root": { "type": "disk", "path": "/", "pool": "default" },
+        "data": { "type": "disk", "path": "/data", "pool": "default", "source": "vol-data" },
+        "eth0": { "type": "nic", "name": "eth0", "network": "my-app-default" },
+        "http": { "type": "proxy", "listen": "tcp:0.0.0.0:8080", "connect": "tcp:127.0.0.1:80" }
+      },
+      "state": {
+        "pid": 1234,
+        "started_at": "2026-12-17T07:38:12Z",
+        "network": {
+          "eth0": {
+            "hwaddr": "00:16:3e:11:22:33",
+            "addresses": [
+              { "family": "inet", "address": "10.0.0.5", "netmask": "24", "scope": "global" }
+            ]
+          }
+        }
+      }
+    })
+    .to_string(),
+  );
+
+  // Foreign project (no deploy record).
+  fake.project("foreign", None);
+  fake.instance(
+    "foreign",
+    "secret-1",
+    json!({
+      "volatile.uuid": "ffffffff-0000-0000-0000-000000000000",
+      "user.label.incus-compose.service": "secret",
+    }),
+  );
+
+  // Inspect through the full PeripheryRequest::InspectContainer path.
+  let by_name = InspectContainer {
+    name: String::from("my_app-web-1"),
+  }
+  .resolve(&args())
+  .await
+  .unwrap();
+  let by_uuid = InspectContainer {
+    name: String::from("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"),
+  }
+  .resolve(&args())
+  .await
+  .unwrap();
+  assert_eq!(by_name, by_uuid);
+  assert_eq!(by_name.name.as_deref(), Some("my_app-web-1"));
+  assert_eq!(by_name.path.as_deref(), Some("nginx"));
+  assert_eq!(by_name.args, ["-g", "daemon off;"]);
+  assert_eq!(
+    by_name.state.as_ref().unwrap().status,
+    ContainerStateStatusEnum::Running
+  );
+  assert_eq!(by_name.state.as_ref().unwrap().pid, Some(1234));
+  assert_eq!(by_name.mounts.len(), 1);
+  assert_eq!(by_name.mounts[0].destination.as_deref(), Some("/data"));
+  assert_eq!(by_name.config.as_ref().unwrap().env, ["PORT=8080"]);
+  assert_eq!(
+    by_name.host_config.as_ref().unwrap().memory,
+    Some(256 * 1024 * 1024)
+  );
+
+  // Foreign project is refused by both name and UUID.
+  for target in
+    ["foreign-secret-1", "ffffffff-0000-0000-0000-000000000000"]
+  {
+    let e = InspectContainer {
+      name: String::from(target),
+    }
+    .resolve(&args())
+    .await
+    .unwrap_err();
+    assert!(e.to_string().contains("was not found"), "{e}");
+  }
+
+  // Empty name fails closed.
+  let e = InspectContainer {
+    name: String::from(" "),
+  }
+  .resolve(&args())
+  .await
+  .unwrap_err();
+  assert!(e.to_string().contains("required"), "{e}");
+
+  // Incus API failures propagate cleanly (fail closed).
+  fake.set("broken-GET-instances", "");
+  let e = InspectContainer {
+    name: String::from("my_app-web-1"),
+  }
+  .resolve(&args())
+  .await
+  .unwrap_err();
+  assert!(format!("{e:#}").contains("it broke"), "{e:#}");
+  fake.unset("broken-GET-instances");
+
+  fake.set("broken-GET-projects", "");
+  let e = InspectContainer {
+    name: String::from("my_app-web-1"),
+  }
+  .resolve(&args())
+  .await
+  .unwrap_err();
+  assert!(format!("{e:#}").contains("it broke"), "{e:#}");
+  fake.unset("broken-GET-projects");
+
+  // Corrupt deploy record fails closed (record::all() error branch).
+  fake.set("root/incus/records/broken.json", "{");
+  InspectContainer {
+    name: String::from("my_app-web-1"),
+  }
+  .resolve(&args())
+  .await
+  .unwrap_err();
+}

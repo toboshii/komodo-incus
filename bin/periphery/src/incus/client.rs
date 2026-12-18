@@ -429,10 +429,46 @@ pub struct IncusInstance {
   pub status_code: u32,
   #[serde(default)]
   pub created_at: String,
+  #[serde(default)]
+  pub last_used_at: String,
   #[serde(default, deserialize_with = "null_default")]
   pub config: HashMap<String, String>,
   #[serde(default, deserialize_with = "null_default")]
+  pub expanded_config: HashMap<String, String>,
+  #[serde(default, deserialize_with = "null_default")]
   pub expanded_devices: HashMap<String, HashMap<String, String>>,
+  #[serde(default)]
+  pub state: Option<IncusInstanceState>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct IncusInstanceState {
+  #[serde(default)]
+  pub pid: i64,
+  #[serde(default)]
+  pub started_at: String,
+  #[serde(default, deserialize_with = "null_default")]
+  pub network: HashMap<String, IncusInstanceNetwork>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct IncusInstanceNetwork {
+  #[serde(default, deserialize_with = "null_default")]
+  pub addresses: Vec<IncusInstanceNetworkAddress>,
+  #[serde(default)]
+  pub hwaddr: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct IncusInstanceNetworkAddress {
+  #[serde(default)]
+  pub family: String,
+  #[serde(default)]
+  pub address: String,
+  #[serde(default)]
+  pub netmask: String,
+  #[serde(default)]
+  pub scope: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
