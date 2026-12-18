@@ -17,6 +17,7 @@ use crate::{
 
 pub mod compose;
 pub mod host;
+pub mod inspect;
 pub mod lists;
 
 mod client;
@@ -91,7 +92,8 @@ fn check_supported_by_incus(
     | CommitCorePublicKeyRotation
     | AbortCorePublicKeyRotation => return Ok(()),
     // These have an Incus branch.
-    ComposePull | ComposeUp | ComposeExecution | PruneImages => {
+    ComposePull | ComposeUp | ComposeExecution | InspectContainer
+    | PruneImages => {
       return Ok(());
     }
     GetComposeLog
@@ -131,6 +133,7 @@ mod tests {
       ComposeExecution,
       ComposePull,
       CancelDeploy,
+      InspectContainer,
       // Daily on every Server by default: does nothing.
       PruneImages,
     ] {

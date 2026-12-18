@@ -212,7 +212,7 @@ fn convert_instance(
 /// are only unique in their Incus project: two Stacks can both have
 /// a `web-1`. An instance named by `container_name` keeps that name,
 /// as with Docker.
-fn container_name(
+pub(super) fn container_name(
   project: &str,
   service: Option<&str>,
   instance: &str,
@@ -234,7 +234,9 @@ fn container_name(
 }
 
 /// From the status codes of the Incus API.
-fn convert_state(status_code: u32) -> ContainerStateStatusEnum {
+pub(super) fn convert_state(
+  status_code: u32,
+) -> ContainerStateStatusEnum {
   match status_code {
     // Running, Thawed, Ready
     103 | 111 | 113 => ContainerStateStatusEnum::Running,
@@ -253,7 +255,7 @@ fn convert_state(status_code: u32) -> ContainerStateStatusEnum {
 }
 
 /// The health ic-healthd writes on the instance.
-fn convert_health(
+pub(super) fn convert_health(
   config: &HashMap<String, String>,
 ) -> HealthStatusEnum {
   // Without a test it only restarts the instance.
@@ -275,7 +277,7 @@ fn convert_health(
 
 /// Published ports are proxy devices:
 /// `listen = tcp:0.0.0.0:8080`, `connect = tcp:127.0.0.1:80`.
-fn convert_ports(
+pub(super) fn convert_ports(
   project: &str,
   instance: &str,
   devices: &HashMap<String, HashMap<String, String>>,
@@ -428,7 +430,7 @@ fn convert_images<'a>(
 /// Unix seconds of the UTC time Incus writes:
 /// `2026-12-17T07:38:11.540474754Z`.
 /// Missing, invalid, or Go zero-time (`0001-01-01...`) values return None.
-fn parse_timestamp(timestamp: &str) -> Option<i64> {
+pub(super) fn parse_timestamp(timestamp: &str) -> Option<i64> {
   let (date, time) = timestamp.strip_suffix('Z')?.split_once('T')?;
   let mut date = date.split('-').map(|n| n.parse::<i64>().ok());
   let (year, month, day) =

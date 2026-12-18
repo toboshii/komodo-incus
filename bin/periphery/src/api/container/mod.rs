@@ -34,6 +34,10 @@ impl Resolve<crate::api::Args> for InspectContainer {
     self,
     _: &crate::api::Args,
   ) -> anyhow::Result<Container> {
+    if crate::incus::enabled() {
+      return crate::incus::inspect::inspect_container(&self.name)
+        .await;
+    }
     let client = docker_client().load();
     let client = client
       .iter()
