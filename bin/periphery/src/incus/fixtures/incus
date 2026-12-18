@@ -1,0 +1,7 @@
+#!/bin/sh
+# Fake `incus` CLI for terminal exec tests, see ../fake.rs.
+dir=$(dirname "$0")
+printf '%s\n' "$@" > "$dir/incus-args"
+env | grep '^INCUS_' | sort > "$dir/incus-env"
+[ -e "$dir/fail-incus" ] && { echo "incus exec failed" >&2; exit 1; }
+exec sh

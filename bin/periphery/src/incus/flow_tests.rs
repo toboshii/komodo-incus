@@ -1791,3 +1791,462 @@ async fn r5_config_dir_and_unreadable_files_refused_by_up_and_pull() {
   assert!(fake.record("r5-unreadable").is_none());
   std::fs::remove_dir(fake.path("app/compose.incus.yaml")).unwrap();
 }
+
+#[tokio::test]
+async fn exec_terminal_opens_in_owned_project_by_name_and_id() {
+  use komodo_client::entities::terminal::{
+    TerminalRecreateMode, TerminalTarget,
+  };
+  use periphery_client::api::terminal::{
+    CreateContainerExecTerminal, DeleteTerminal,
+  };
+
+  let fake = FakeIncus::start("incus-exec-owned");
+  let res = deploy(&fake, fake.stack("my_app"), &[]).await;
+  assert!(res.deployed, "{:?}", res.logs);
+  let uuid = "550e8400-e29b-41d4-a716-446655440000";
+  fake.instance(
+    "my-app",
+    "web-1",
+    json!({
+      "user.label.incus-compose.service": "web",
+      "volatile.uuid": uuid,
+    }),
+  );
+
+  let target = TerminalTarget::Container {
+    server: String::from("incus-exec-owned-srv"),
+    container: String::from("my_app-web-1"),
+  };
+  let terminal = CreateContainerExecTerminal {
+    name: Some(String::from("incus-exec-by-name")),
+    target: target.clone(),
+    container: String::from("my_app-web-1"),
+    command: None,
+    recreate: TerminalRecreateMode::Always,
+  }
+  .resolve(&args())
+  .await
+  .unwrap();
+  assert_eq!(terminal.name, "incus-exec-by-name");
+  assert_eq!(
+    fake.incus_args(),
+    vec![
+      "exec",
+      "--force-local",
+      "--project",
+      "my-app",
+      "-t",
+      "--",
+      "web-1",
+      "sh",
+    ]
+  );
+  assert_eq!(
+    fake.incus_env(),
+    vec![
+      String::from("INCUS_REMOTE=local"),
+      format!("INCUS_SOCKET={}", fake.path("sock").display()),
+    ]
+  );
+  DeleteTerminal {
+    target: target.clone(),
+    terminal: String::from("incus-exec-by-name"),
+  }
+  .resolve(&args())
+  .await
+  .unwrap();
+
+  // Resolve by volatile.uuid ID with a custom quoted command.
+  let stack_target = TerminalTarget::Stack {
+    stack: String::from("incus-exec-owned-stack"),
+    service: Some(String::from("web")),
+  };
+  let terminal = CreateContainerExecTerminal {
+    name: None,
+    target: stack_target.clone(),
+    container: String::from(uuid),
+    command: Some(String::from("sh -c \"echo hi\"")),
+    recreate: TerminalRecreateMode::Always,
+  }
+  .resolve(&args())
+  .await
+  .unwrap();
+  assert!(terminal.name.starts_with(&format!("exec-{uuid}-")));
+  assert_eq!(
+    fake.incus_args(),
+    vec![
+      "exec",
+      "--force-local",
+      "--project",
+      "my-app",
+      "-t",
+      "--",
+      "web-1",
+      "sh",
+      "-c",
+      "echo hi",
+    ]
+  );
+  DeleteTerminal {
+    target: stack_target,
+    terminal: terminal.name,
+  }
+  .resolve(&args())
+  .await
+  .unwrap();
+
+  // Empty command defaults to sh.
+  let terminal = CreateContainerExecTerminal {
+    name: Some(String::from("incus-exec-empty-cmd")),
+    target: target.clone(),
+    container: String::from("my_app-web-1"),
+    command: Some(String::new()),
+    recreate: TerminalRecreateMode::Always,
+  }
+  .resolve(&args())
+  .await
+  .unwrap();
+  assert_eq!(
+    fake.incus_args(),
+    vec![
+      "exec",
+      "--force-local",
+      "--project",
+      "my-app",
+      "-t",
+      "--",
+      "web-1",
+      "sh",
+    ]
+  );
+  DeleteTerminal {
+    target,
+    terminal: terminal.name,
+  }
+  .resolve(&args())
+  .await
+  .unwrap();
+}
+
+#[tokio::test]
+async fn exec_terminal_refuses_foreign_helper_ambiguous_and_bad_inputs()
+ {
+  use komodo_client::entities::terminal::{
+    TerminalRecreateMode, TerminalTarget,
+  };
+  use periphery_client::api::terminal::{
+    CreateContainerAttachTerminal, CreateContainerExecTerminal,
+    DeleteTerminal,
+  };
+
+  let fake = FakeIncus::start("incus-exec-refusals");
+  let res = deploy(&fake, fake.stack("alpha"), &[]).await;
+  assert!(res.deployed, "{:?}", res.logs);
+  let res = deploy(&fake, fake.stack("beta"), &[]).await;
+  assert!(res.deployed, "{:?}", res.logs);
+
+  // Foreign projects (default and hand-created) with containers.
+  fake.project("default", None);
+  fake.instance(
+    "default",
+    "web-1",
+    json!({
+      "user.label.incus-compose.service": "web",
+      "volatile.uuid": "11111111-1111-1111-1111-111111111111",
+    }),
+  );
+  fake.project("hand-made", None);
+  fake.instance(
+    "hand-made",
+    "api-1",
+    json!({
+      "user.label.incus-compose.service": "api",
+      "volatile.uuid": "22222222-2222-2222-2222-222222222222",
+    }),
+  );
+
+  // Helper instances inside an owned project.
+  fake.instance(
+    "alpha",
+    "healthd",
+    json!({
+      "user.healthcheck.daemon": "true",
+      "volatile.uuid": "33333333-3333-3333-3333-333333333333",
+    }),
+  );
+  fake.instance(
+    "alpha",
+    "ic-seed",
+    json!({
+      "user.incus-compose.temp": "true",
+      "volatile.uuid": "44444444-4444-4444-4444-444444444444",
+    }),
+  );
+
+  // Ambiguous custom container_name across two owned projects.
+  fake.instance(
+    "alpha",
+    "shared-app",
+    json!({
+      "user.label.incus-compose.service": "web",
+      "volatile.uuid": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+    }),
+  );
+  fake.instance(
+    "beta",
+    "shared-app",
+    json!({
+      "user.label.incus-compose.service": "web",
+      "volatile.uuid": "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+    }),
+  );
+
+  let target = TerminalTarget::Container {
+    server: String::from("incus-exec-refusals-srv"),
+    container: String::from("unused"),
+  };
+
+  // Foreign projects and helper instances are refused.
+  for container in [
+    "default-web-1",
+    "11111111-1111-1111-1111-111111111111",
+    "hand-made-api-1",
+    "22222222-2222-2222-2222-222222222222",
+    "alpha-healthd",
+    "33333333-3333-3333-3333-333333333333",
+    "alpha-ic-seed",
+    "44444444-4444-4444-4444-444444444444",
+    "missing-web-1",
+  ] {
+    let err = CreateContainerExecTerminal {
+      name: Some(String::from("refused")),
+      target: target.clone(),
+      container: container.to_string(),
+      command: None,
+      recreate: TerminalRecreateMode::Always,
+    }
+    .resolve(&args())
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(
+      err.contains("not found in any Komodo-managed Incus project"),
+      "{container}: {err}"
+    );
+  }
+
+  // Invalid container names and flags are refused.
+  for bad in [
+    "",
+    "a",
+    "-u 0 --privileged web",
+    "--project default web",
+    "local:web-1",
+    "web;id",
+  ] {
+    let err = CreateContainerExecTerminal {
+      name: Some(String::from("refused")),
+      target: target.clone(),
+      container: bad.to_string(),
+      command: None,
+      recreate: TerminalRecreateMode::Always,
+    }
+    .resolve(&args())
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("Invalid container name"), "{bad}: {err}");
+  }
+
+  // Deployment target is refused on Incus.
+  let err = CreateContainerExecTerminal {
+    name: Some(String::from("refused")),
+    target: TerminalTarget::Deployment {
+      deployment: String::from("dep-1"),
+    },
+    container: String::from("alpha-web-1"),
+    command: None,
+    recreate: TerminalRecreateMode::Always,
+  }
+  .resolve(&args())
+  .await
+  .unwrap_err()
+  .to_string();
+  assert!(err.contains("Deployments are not supported"), "{err}");
+
+  // Attach terminal is refused on Incus.
+  let err = CreateContainerAttachTerminal {
+    name: Some(String::from("refused")),
+    target: target.clone(),
+    container: String::from("alpha-web-1"),
+    recreate: TerminalRecreateMode::Always,
+  }
+  .resolve(&args())
+  .await
+  .unwrap_err()
+  .to_string();
+  assert!(
+    err.contains("Container attach terminals are not supported"),
+    "{err}"
+  );
+
+  // Ambiguous name is refused and asks for container ID.
+  let err = CreateContainerExecTerminal {
+    name: Some(String::from("refused")),
+    target: target.clone(),
+    container: String::from("shared-app"),
+    command: None,
+    recreate: TerminalRecreateMode::Always,
+  }
+  .resolve(&args())
+  .await
+  .unwrap_err()
+  .to_string();
+  assert!(err.contains("matches multiple Incus instances"), "{err}");
+  assert!(err.contains("container ID"), "{err}");
+
+  // Bad exec command is refused before spawning incus.
+  let err = CreateContainerExecTerminal {
+    name: Some(String::from("refused")),
+    target: target.clone(),
+    container: String::from("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"),
+    command: Some(String::from("sh -c \"unclosed")),
+    recreate: TerminalRecreateMode::Always,
+  }
+  .resolve(&args())
+  .await
+  .unwrap_err()
+  .to_string();
+  assert!(err.contains("Invalid exec command"), "{err}");
+
+  // None of the refused requests ever spawned `incus`.
+  assert!(fake.incus_args().is_empty());
+
+  // Specifying the container ID resolves the ambiguous name and spawns incus.
+  let terminal = CreateContainerExecTerminal {
+    name: Some(String::from("incus-exec-ambiguous-id")),
+    target: target.clone(),
+    container: String::from("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"),
+    command: Some(String::from("sh")),
+    recreate: TerminalRecreateMode::Always,
+  }
+  .resolve(&args())
+  .await
+  .unwrap();
+  assert_eq!(
+    fake.incus_args(),
+    vec![
+      "exec",
+      "--force-local",
+      "--project",
+      "beta",
+      "-t",
+      "--",
+      "shared-app",
+      "sh",
+    ]
+  );
+  DeleteTerminal {
+    target: target.clone(),
+    terminal: terminal.name,
+  }
+  .resolve(&args())
+  .await
+  .unwrap();
+
+  // If `incus exec` exits immediately with an error, CreateContainerExecTerminal fails.
+  fake.set("fail-incus", "1");
+  let err = CreateContainerExecTerminal {
+    name: Some(String::from("incus-exec-fail")),
+    target,
+    container: String::from("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"),
+    command: Some(String::from("sh")),
+    recreate: TerminalRecreateMode::Always,
+  }
+  .resolve(&args())
+  .await
+  .unwrap_err()
+  .to_string();
+  assert!(err.contains("Failed to init terminal"), "{err}");
+}
+
+#[tokio::test]
+async fn exec_terminal_respects_disabled_config_and_fails_closed_on_errors()
+ {
+  use komodo_client::entities::terminal::{
+    TerminalRecreateMode, TerminalTarget,
+  };
+  use periphery_client::api::terminal::CreateContainerExecTerminal;
+
+  // 1. disable_container_terminals = true refuses before touching Incus.
+  {
+    let _fake = FakeIncus::with_config("incus-exec-disabled", |c| {
+      c.disable_container_terminals = true;
+    });
+    let err = CreateContainerExecTerminal {
+      name: Some(String::from("disabled")),
+      target: TerminalTarget::Container {
+        server: String::from("srv"),
+        container: String::from("app-web-1"),
+      },
+      container: String::from("app-web-1"),
+      command: None,
+      recreate: TerminalRecreateMode::Always,
+    }
+    .resolve(&args())
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(
+      err.contains("Container Terminals are disabled"),
+      "{err}"
+    );
+  }
+
+  // 2. Corrupt deploy record fails closed.
+  {
+    let fake = FakeIncus::start("incus-exec-corrupt-record");
+    let records_dir = fake.path("root/incus/records");
+    std::fs::create_dir_all(&records_dir).unwrap();
+    std::fs::write(records_dir.join("app.json"), "{not json")
+      .unwrap();
+    let err = CreateContainerExecTerminal {
+      name: Some(String::from("corrupt")),
+      target: TerminalTarget::Container {
+        server: String::from("srv"),
+        container: String::from("app-web-1"),
+      },
+      container: String::from("app-web-1"),
+      command: None,
+      recreate: TerminalRecreateMode::Always,
+    }
+    .resolve(&args())
+    .await
+    .unwrap_err();
+    assert!(!err.to_string().is_empty());
+  }
+
+  // 3. Unreachable Incus socket fails closed.
+  {
+    let _fake = FakeIncus::with_config("incus-exec-no-sock", |c| {
+      c.incus_socket =
+        std::path::PathBuf::from("/nonexistent/incus.sock");
+    });
+    let err = CreateContainerExecTerminal {
+      name: Some(String::from("nosock")),
+      target: TerminalTarget::Container {
+        server: String::from("srv"),
+        container: String::from("app-web-1"),
+      },
+      container: String::from("app-web-1"),
+      command: None,
+      recreate: TerminalRecreateMode::Always,
+    }
+    .resolve(&args())
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("Failed to reach Incus"), "{err}");
+  }
+}

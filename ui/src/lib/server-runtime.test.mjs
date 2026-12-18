@@ -6,13 +6,16 @@ import { readFileSync } from "node:fs";
 import { Types } from "komodo_client";
 import {
   activeServerDockerView,
+  allowContainerAttach,
   allowContainerBatchActions,
   allowImageDelete,
+  effectiveContainerTerminalMode,
   hasSelectableContainers,
   incusServerIds,
   isIncusRuntime,
   selectableContainerKeys,
   serverDockerViews,
+  terminalCommands,
 } from "./server-runtime.ts";
 
 test("isIncusRuntime matches only Incus", () => {
@@ -58,6 +61,39 @@ test("batch container actions are hidden on an Incus Server", () => {
 test("image delete is hidden on an Incus Server", () => {
   assert.equal(allowImageDelete(true), false);
   assert.equal(allowImageDelete(false), true);
+});
+
+test("container attach is hidden on an Incus Server", () => {
+  assert.equal(allowContainerAttach(true), false);
+  assert.equal(allowContainerAttach(false), true);
+
+  assert.deepEqual(terminalCommands(["sh", "bash", "attach"], false, true), [
+    "sh",
+    "bash",
+  ]);
+  assert.deepEqual(terminalCommands(["sh", "bash", "attach"], false, false), [
+    "sh",
+    "bash",
+    "attach",
+  ]);
+  assert.deepEqual(terminalCommands(["sh", "bash", "attach"], true, true), [
+    "sh",
+    "bash",
+    "attach",
+  ]);
+
+  assert.equal(
+    effectiveContainerTerminalMode(Types.ContainerTerminalMode.Attach, true),
+    Types.ContainerTerminalMode.Exec,
+  );
+  assert.equal(
+    effectiveContainerTerminalMode(Types.ContainerTerminalMode.Exec, true),
+    Types.ContainerTerminalMode.Exec,
+  );
+  assert.equal(
+    effectiveContainerTerminalMode(Types.ContainerTerminalMode.Attach, false),
+    Types.ContainerTerminalMode.Attach,
+  );
 });
 
 test("global Containers page excludes Incus rows from selection and batch actions", () => {
@@ -183,4 +219,41 @@ test("UI components wire Incus runtime guards", () => {
   assert.match(imagePage, /const incus = useIsIncusServer\(serverId\);/);
   assert.match(imagePage, /const canDelete = allowImageDelete\(incus\);/);
   assert.match(imagePage, /executions=\{\s*canDelete &&\s*unused && \(/);
+
+  // NewTerminal picker omits attach and forces Exec on Incus.
+  const newTerminalPicker = readFileSync(
+    new URL("../components/terminal/new.tsx", import.meta.url),
+    "utf8",
+  );
+  assert.match(newTerminalPicker, /const incus = useIsIncusServer\(serverId\);/);
+  assert.match(
+    newTerminalPicker,
+    /const allowAttach = allowContainerAttach\(incus\);/,
+  );
+  assert.match(
+    newTerminalPicker,
+    /const visibleCommands = terminalCommands\(commands, isServer, incus\);/,
+  );
+  assert.match(
+    newTerminalPicker,
+    /effectiveContainerTerminalMode\(/,
+  );
+
+  // Global New Terminal dialog hides Mode selector and forces Exec on Incus.
+  const newTerminalPage = readFileSync(
+    new URL("../pages/terminals/new.tsx", import.meta.url),
+    "utf8",
+  );
+  assert.match(
+    newTerminalPage,
+    /mode: effectiveContainerTerminalMode\(baseRequest\.mode, !showMode\)/,
+  );
+  assert.match(
+    newTerminalPage,
+    /const incus = useIsIncusServer\(params\.server\);[\s\S]*?showMode=\{allowContainerAttach\(incus\)\}/,
+  );
+  assert.match(
+    newTerminalPage,
+    /const stackServerId = useStack\(params\.stack\)\?\.info\.server_id;[\s\S]*?const incus = useIsIncusServer\(stackServerId\);[\s\S]*?showMode=\{allowContainerAttach\(incus\)\}/,
+  );
 });

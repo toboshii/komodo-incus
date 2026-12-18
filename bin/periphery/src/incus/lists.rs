@@ -212,7 +212,7 @@ fn convert_instance(
 /// are only unique in their Incus project: two Stacks can both have
 /// a `web-1`. An instance named by `container_name` keeps that name,
 /// as with Docker.
-fn container_name(
+pub(super) fn container_name(
   project: &str,
   service: Option<&str>,
   instance: &str,

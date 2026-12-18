@@ -16,6 +16,7 @@ use crate::{
 };
 
 pub mod compose;
+pub mod exec;
 pub mod host;
 pub mod lists;
 
@@ -29,7 +30,7 @@ mod live_proof;
 mod record;
 
 /// Periphery's config, or the one a test set ([fake::FakeIncus]).
-fn config() -> &'static PeripheryConfig {
+pub(crate) fn config() -> &'static PeripheryConfig {
   #[cfg(test)]
   if let Some(config) = fake::config() {
     return config;
@@ -91,7 +92,11 @@ fn check_supported_by_incus(
     | CommitCorePublicKeyRotation
     | AbortCorePublicKeyRotation => return Ok(()),
     // These have an Incus branch.
-    ComposePull | ComposeUp | ComposeExecution | PruneImages => {
+    ComposePull
+    | ComposeUp
+    | ComposeExecution
+    | PruneImages
+    | CreateContainerExecTerminal => {
       return Ok(());
     }
     GetComposeLog
@@ -100,8 +105,8 @@ fn check_supported_by_incus(
     | GetContainerLogSearch => {
       "Container logs are not supported yet on an Incus Server."
     }
-    CreateContainerExecTerminal => {
-      "Container terminals are not supported yet on an Incus Server."
+    CreateContainerAttachTerminal => {
+      "Container attach terminals are not supported on an Incus Server. Use an exec terminal instead."
     }
     GetLatestImageDigest => {
       "Image update checks are not supported yet on an Incus Server."
@@ -133,6 +138,7 @@ mod tests {
       CancelDeploy,
       // Daily on every Server by default: does nothing.
       PruneImages,
+      CreateContainerExecTerminal,
     ] {
       check_supported_by_incus(request).unwrap();
     }
@@ -149,7 +155,6 @@ mod tests {
       Build,
       GetLatestImageDigest,
       GetComposeLog,
-      CreateContainerExecTerminal,
       CreateContainerAttachTerminal,
     ] {
       let e = check_supported_by_incus(request).unwrap_err();
@@ -169,8 +174,8 @@ mod tests {
         "Container logs are not supported yet",
       ),
       (
-        CreateContainerExecTerminal,
-        "Container terminals are not supported yet",
+        CreateContainerAttachTerminal,
+        "Container attach terminals are not supported on an Incus Server",
       ),
       (
         GetLatestImageDigest,

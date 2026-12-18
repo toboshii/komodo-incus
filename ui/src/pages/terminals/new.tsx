@@ -10,6 +10,12 @@ import ContainerSelector from "@/components/docker/container-selector";
 import StackServiceSelector from "@/components/stack-service-selector";
 import { useShiftKeyListener } from "mogh_ui";
 import { terminalLink } from "@/lib/links";
+import {
+  allowContainerAttach,
+  effectiveContainerTerminalMode,
+} from "@/lib/server-runtime";
+import { useIsIncusServer } from "@/resources/server/runtime";
+import { useStack } from "@/resources/stack";
 
 const TERMINAL_TYPES: Types.TerminalTarget["type"][] = [
   "Server",
@@ -118,7 +124,12 @@ function CreateTerminalLayout({
     },
   });
   const onConfirm = () => {
-    mutate(finalize(baseRequest));
+    mutate(
+      finalize({
+        ...baseRequest,
+        mode: effectiveContainerTerminalMode(baseRequest.mode, !showMode),
+      }),
+    );
   };
   const nodes: Node[] = [
     {
@@ -216,7 +227,7 @@ function CreateTerminalLayout({
 
       <Button
         loading={isPending}
-        onClick={() => mutate(finalize(baseRequest))}
+        onClick={onConfirm}
         leftSection={<ICONS.Create size="1rem" />}
       >
         Create
@@ -318,6 +329,7 @@ function CreateContainerTerminal({
     // when the list query resolves after mount.
     _setParams((params) => ({ ...params, server: firstServer }));
   }, [opened, firstServer, changed]);
+  const incus = useIsIncusServer(params.server);
   return (
     <CreateTerminalLayout
       type={type}
@@ -364,7 +376,7 @@ function CreateContainerTerminal({
           ),
         },
       ]}
-      showMode
+      showMode={allowContainerAttach(incus)}
     />
   );
 }
@@ -403,6 +415,8 @@ function CreateStackServiceTerminal({
     // when the list query resolves after mount.
     _setParams((params) => ({ ...params, stack: firstStack }));
   }, [opened, firstStack, changed]);
+  const stackServerId = useStack(params.stack)?.info.server_id;
+  const incus = useIsIncusServer(stackServerId);
   return (
     <CreateTerminalLayout
       type={type}
@@ -449,7 +463,7 @@ function CreateStackServiceTerminal({
           ),
         },
       ]}
-      showMode
+      showMode={allowContainerAttach(incus)}
     />
   );
 }
