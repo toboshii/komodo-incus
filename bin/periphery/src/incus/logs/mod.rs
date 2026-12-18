@@ -73,6 +73,7 @@ struct Collector {
   dropped_lines: HashMap<String, usize>,
   console_timeout: Duration,
   transient_report_after: Duration,
+  cleanup_interval: Duration,
   transient_since: HashMap<String, Instant>,
   transient_reported: HashSet<String>,
   invalid_names_warned: HashSet<String>,
@@ -80,6 +81,8 @@ struct Collector {
   last_instance_errors: HashMap<String, String>,
   last_disk_error: Option<String>,
   last_cleanup: Instant,
+  #[cfg(test)]
+  warnings: Vec<String>,
 }
 
 impl Collector {
@@ -104,6 +107,7 @@ impl Collector {
       dropped_lines: HashMap::new(),
       console_timeout: CONSOLE_TIMEOUT,
       transient_report_after: TRANSIENT_REPORT_AFTER,
+      cleanup_interval: CLEANUP_INTERVAL,
       transient_since: HashMap::new(),
       transient_reported: HashSet::new(),
       invalid_names_warned: HashSet::new(),
@@ -111,7 +115,15 @@ impl Collector {
       last_instance_errors: HashMap::new(),
       last_disk_error: None,
       last_cleanup: Instant::now(),
+      #[cfg(test)]
+      warnings: Vec::new(),
     }
+  }
+
+  fn emit_warn(&mut self, msg: String) {
+    warn!("{msg}");
+    #[cfg(test)]
+    self.warnings.push(msg);
   }
 
   async fn poll_once(&mut self) -> bool {
@@ -194,10 +206,10 @@ impl Collector {
         || validate_path_component(&instance.name).is_err()
       {
         if self.invalid_names_warned.insert(key) {
-          warn!(
+          self.emit_warn(format!(
             "Incus log collector: skipping instance with invalid name {:?}/{:?}",
             instance.project, instance.name
-          );
+          ));
         }
         continue;
       }
@@ -243,19 +255,19 @@ impl Collector {
         meta.running_cursor = None;
       }
 
-      if meta.compose_project != record.project
-        || meta.incus_project != instance.project
-        || meta.instance_name != instance.name
-        || meta.service != service
-        || meta.container_name != display_name
-        || meta.uuid != uuid
-      {
-        meta.compose_project = record.project.clone();
-        meta.incus_project = instance.project.clone();
-        meta.instance_name = instance.name.clone();
-        meta.service = service;
-        meta.container_name = display_name;
-        meta.uuid = uuid.clone();
+      let updated = store::InstanceMeta {
+        compose_project: record.project.clone(),
+        incus_project: instance.project.clone(),
+        instance_name: instance.name.clone(),
+        service,
+        container_name: display_name,
+        uuid: uuid.clone(),
+        stopped_read: meta.stopped_read.clone(),
+        running_cursor: meta.running_cursor.clone(),
+        partial_hex: meta.partial_hex.clone(),
+      };
+      if *meta != updated {
+        *meta = updated;
         state_dirty = true;
       }
 
@@ -396,7 +408,10 @@ impl Collector {
           if first.elapsed() >= self.transient_report_after
             && self.transient_reported.insert(target.key.clone())
           {
-            warn!("Incus log collector ({}): {msg}", target.key);
+            self.emit_warn(format!(
+              "Incus log collector ({}): {msg}",
+              target.key
+            ));
             self.enqueue_error_note(&target, &ts, &msg);
           }
         }
@@ -407,7 +422,10 @@ impl Collector {
           let is_new =
             self.last_instance_errors.get(&target.key) != Some(&msg);
           if is_new {
-            warn!("Incus log collector ({}): {msg}", target.key);
+            self.emit_warn(format!(
+              "Incus log collector ({}): {msg}",
+              target.key
+            ));
             self
               .last_instance_errors
               .insert(target.key.clone(), msg.clone());
@@ -504,39 +522,6 @@ impl Collector {
       if console.bytes.is_empty() && lines.is_empty() {
         return state_dirty;
       }
-      if lines.is_empty() {
-        // Only partial-line bytes arrived: persist cursor + partial
-        // line in state.json immediately so a restart keeps them.
-        if !self.has_pending_for(&target.key)
-          && let Some(meta) =
-            self.persisted.instances.get_mut(&target.key)
-        {
-          apply_running_advance(
-            meta,
-            &current_stopped.uuid,
-            &current_stopped.last_used_at,
-            &console.bytes,
-            partial_hex,
-          );
-          return true;
-        }
-        // If earlier batches for this key are still queued, attach
-        // this advance so state stays ordered behind them.
-        self.enqueue_write(PendingWrite {
-          key: target.key,
-          project: target.project,
-          instance: target.instance,
-          timestamp: ts,
-          lines: Vec::new(),
-          advance: Some(StateAdvance::Running {
-            uuid: current_stopped.uuid,
-            last_used_at: current_stopped.last_used_at,
-            raw_bytes: console.bytes,
-            partial_hex,
-          }),
-        });
-        return state_dirty;
-      }
       self.enqueue_write(PendingWrite {
         key: target.key,
         project: target.project,
@@ -607,10 +592,6 @@ impl Collector {
     self.pending_writes.push_back(batch);
   }
 
-  fn has_pending_for(&self, key: &str) -> bool {
-    self.pending_writes.iter().any(|b| b.key == key)
-  }
-
   fn effective_cursor(&self, key: &str) -> Option<RunningCursor> {
     let mut cursor = self
       .persisted
@@ -628,20 +609,7 @@ impl Collector {
         ..
       }) = &batch.advance
       {
-        let c = match cursor.as_mut() {
-          Some(c)
-            if c.uuid == *uuid && c.last_used_at == *last_used_at =>
-          {
-            c
-          }
-          _ => cursor.insert(RunningCursor {
-            uuid: uuid.clone(),
-            last_used_at: last_used_at.clone(),
-            bytes_read: 0,
-            tail_hex: String::new(),
-          }),
-        };
-        c.advance(raw_bytes);
+        advance_cursor(&mut cursor, uuid, last_used_at, raw_bytes);
       }
     }
     cursor
@@ -653,7 +621,8 @@ impl Collector {
     active_projects: HashSet<String>,
     mut state_dirty: bool,
   ) {
-    let run_cleanup = self.last_cleanup.elapsed() >= CLEANUP_INTERVAL;
+    let run_cleanup =
+      self.last_cleanup.elapsed() >= self.cleanup_interval;
     if run_cleanup {
       self.last_cleanup = Instant::now();
     }
@@ -787,7 +756,7 @@ impl Collector {
     match first_err {
       Some(err) => {
         if self.last_disk_error.as_deref() != Some(err.as_str()) {
-          warn!("Incus log storage error: {err}");
+          self.emit_warn(format!("Incus log storage error: {err}"));
           self.last_disk_error = Some(err);
         }
       }
@@ -808,10 +777,28 @@ impl Collector {
   fn report_incus_error(&mut self, err: anyhow::Error) {
     let msg = format!("{err:#}");
     if self.last_incus_error.as_deref() != Some(msg.as_str()) {
-      warn!("Incus log collector: {msg}");
+      self.emit_warn(format!("Incus log collector: {msg}"));
       self.last_incus_error = Some(msg);
     }
   }
+}
+
+fn advance_cursor(
+  cursor: &mut Option<RunningCursor>,
+  uuid: &str,
+  last_used_at: &str,
+  raw_bytes: &[u8],
+) {
+  let c = match cursor.as_mut() {
+    Some(c) if c.uuid == uuid && c.last_used_at == last_used_at => c,
+    _ => cursor.insert(RunningCursor {
+      uuid: uuid.to_string(),
+      last_used_at: last_used_at.to_string(),
+      bytes_read: 0,
+      tail_hex: String::new(),
+    }),
+  };
+  c.advance(raw_bytes);
 }
 
 fn apply_running_advance(
@@ -821,16 +808,12 @@ fn apply_running_advance(
   raw_bytes: &[u8],
   partial_hex: String,
 ) {
-  let cursor = match meta.running_cursor.as_mut() {
-    Some(c) if c.uuid == uuid && c.last_used_at == last_used_at => c,
-    _ => meta.running_cursor.insert(RunningCursor {
-      uuid: uuid.to_string(),
-      last_used_at: last_used_at.to_string(),
-      bytes_read: 0,
-      tail_hex: String::new(),
-    }),
-  };
-  cursor.advance(raw_bytes);
+  advance_cursor(
+    &mut meta.running_cursor,
+    uuid,
+    last_used_at,
+    raw_bytes,
+  );
   meta.partial_hex = partial_hex;
 }
 
@@ -949,7 +932,7 @@ fn stopped_unread_slice<'a>(
 }
 
 fn rfind_slice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-  if needle.is_empty() || needle.len() > haystack.len() {
+  if needle.len() > haystack.len() {
     return None;
   }
   haystack
@@ -1262,10 +1245,13 @@ mod tests {
     std::fs::write(&logs_root, "blocker").unwrap();
 
     let mut c = Collector::new(LogStorageConfig::from_config());
-    c.max_pending_bytes = 200;
+    // Exact fit for first batch: 2*(5+32) + 14 (raw_bytes) + 64 = 152 bytes.
+    c.max_pending_bytes = 152;
 
     fake.write_console("app", "web-1", b"old-1\r\nold-2\r\n");
     c.poll_once().await;
+    assert!(c.dropped_lines.is_empty());
+
     fake.write_console("app", "web-1", b"mid-1\r\nmid-2\r\n");
     c.poll_once().await;
     fake.write_console("app", "web-1", b"new-1\r\n");
@@ -1276,11 +1262,223 @@ mod tests {
 
     let lines = read_stored(&fake, "app", "web-1");
     assert!(
-      lines.iter().any(|l| l.contains("dropped")
-        && l.contains("disk write failures")),
+      lines.iter().any(|l| {
+        l == "[komodo] dropped 3 lines after disk write failures"
+          || l == "[komodo] dropped 4 lines after disk write failures"
+          || l == "[komodo] dropped 2 lines after disk write failures"
+      }),
+      "{lines:?}"
+    );
+    // Count must not be 0 (catches += mutated to *=).
+    assert!(
+      !lines.iter().any(|l| l.contains("dropped 0 lines")),
       "{lines:?}"
     );
     assert!(lines.iter().any(|l| l == "new-1"), "{lines:?}");
+
+    // Partial-only batch accounts for raw_bytes in approx_bytes.
+    let p = PendingWrite {
+      key: "app/web-1".into(),
+      project: "app".into(),
+      instance: "web-1".into(),
+      timestamp: String::new(),
+      lines: Vec::new(),
+      advance: Some(StateAdvance::Running {
+        uuid: "u".into(),
+        last_used_at: "t".into(),
+        raw_bytes: vec![b'a'; 500],
+        partial_hex: String::new(),
+      }),
+    };
+    assert_eq!(p.approx_bytes(), 564);
+  }
+
+  #[tokio::test]
+  async fn collector_warnings_are_once_only_and_invalid_names_skipped()
+   {
+    let fake = FakeIncus::start("logs-warnings");
+    make_owned_project(&fake, "app");
+    fake.instance(
+      "app",
+      "web-1",
+      json!({ "user.label.incus-compose.service": "web", "volatile.uuid": "u-w" }),
+    );
+    fake.instance(
+      "app",
+      ".invalid",
+      json!({ "user.label.incus-compose.service": "bad", "volatile.uuid": "u-b" }),
+    );
+    fake.requests();
+
+    let mut c = Collector::new(LogStorageConfig::from_config());
+    c.transient_report_after = Duration::from_millis(20);
+
+    // Invalid instance name is skipped and warned only once.
+    c.poll_once().await;
+    c.poll_once().await;
+    assert_eq!(
+      c.warnings
+        .iter()
+        .filter(|m| m.contains("invalid name"))
+        .count(),
+      1,
+      "{:?}",
+      c.warnings
+    );
+    assert!(
+      fake.requests().iter().all(|r| !r.contains(".invalid")),
+      "invalid instance name should never be polled"
+    );
+
+    // Incus list error warned once across repeated polls; warned again after recovery.
+    c.warnings.clear();
+    fake.set("broken-GET-instances", "");
+    c.poll_once().await;
+    c.poll_once().await;
+    assert_eq!(c.warnings.len(), 1, "{:?}", c.warnings);
+    fake.unset("broken-GET-instances");
+    c.poll_once().await;
+    fake.set("broken-GET-instances", "");
+    c.poll_once().await;
+    assert_eq!(c.warnings.len(), 2, "{:?}", c.warnings);
+    fake.unset("broken-GET-instances");
+
+    // Instance 500 error warned once; after recovery (clear_instance_errors), warned again.
+    c.warnings.clear();
+    fake.set("console-500-app-web-1", "boom");
+    c.poll_once().await;
+    c.poll_once().await;
+    assert_eq!(c.warnings.len(), 1, "{:?}", c.warnings);
+    fake.unset("console-500-app-web-1");
+    c.poll_once().await;
+    fake.set("console-500-app-web-1", "boom");
+    c.poll_once().await;
+    assert_eq!(c.warnings.len(), 2, "{:?}", c.warnings);
+    fake.unset("console-500-app-web-1");
+
+    // Disk error warned once across repeated failures.
+    c.warnings.clear();
+    let logs_root = fake.path("root/incus/logs");
+    std::fs::remove_dir_all(&logs_root).unwrap();
+    std::fs::write(&logs_root, "blocker").unwrap();
+    fake.write_console("app", "web-1", b"x\r\n");
+    c.poll_once().await;
+    c.poll_once().await;
+    assert_eq!(
+      c.warnings
+        .iter()
+        .filter(|m| m.contains("storage error"))
+        .count(),
+      1,
+      "{:?}",
+      c.warnings
+    );
+    std::fs::remove_file(&logs_root).unwrap();
+  }
+
+  #[tokio::test]
+  async fn collector_busy_threshold_cursor_resets_metadata_and_cleanup()
+   {
+    let fake = FakeIncus::start("logs-busy-cursor-cleanup");
+    make_owned_project(&fake, "app");
+    fake.instance(
+      "app",
+      "web-1",
+      json!({ "user.label.incus-compose.service": "web", "volatile.uuid": "u1" }),
+    );
+    let mut c = Collector::new(LogStorageConfig::from_config());
+    assert_eq!(c.max_pending_bytes, 4 * 1024 * 1024);
+
+    // Busy threshold: <16 KiB -> false, >=16 KiB -> true.
+    fake.write_console("app", "web-1", &vec![b'a'; 16 * 1024 - 2]);
+    fake.write_console("app", "web-1", b"\n");
+    assert!(!c.poll_once().await);
+    fake.write_console("app", "web-1", &vec![b'b'; 16 * 1024 - 1]);
+    fake.write_console("app", "web-1", b"\n");
+    assert!(c.poll_once().await);
+
+    // Two consecutive running polls accumulate bytes_read.
+    let bytes_after_two = c
+      .persisted
+      .instances
+      .get("app/web-1")
+      .unwrap()
+      .running_cursor
+      .as_ref()
+      .unwrap()
+      .bytes_read;
+    assert_eq!(bytes_after_two, 32 * 1024 - 1);
+
+    // Restart with same uuid + new last_used_at resets bytes_read.
+    fake.set_instance_uuid(
+      "app",
+      "web-1",
+      "u1",
+      "2026-12-17T09:00:00Z",
+    );
+    fake.set_console_raw(
+      "app",
+      "web-1",
+      b"restarted\r\n",
+      b"restarted\r\n",
+    );
+    c.poll_once().await;
+    assert_eq!(
+      c.persisted
+        .instances
+        .get("app/web-1")
+        .unwrap()
+        .running_cursor
+        .as_ref()
+        .unwrap()
+        .bytes_read,
+      11
+    );
+
+    // Metadata update (service changed) persists to state.json.
+    fake.instance(
+      "app",
+      "web-1",
+      json!({ "user.label.incus-compose.service": "frontend", "volatile.uuid": "u1" }),
+    );
+    c.poll_once().await;
+    let state =
+      store::load_state(&fake.path("root/incus/logs")).unwrap();
+    assert_eq!(
+      state.instances["app/web-1"].service.as_deref(),
+      Some("frontend")
+    );
+
+    // Stopped container with empty console.log persists stopped_read so 2nd poll skips /console.
+    fake.instance(
+      "app",
+      "empty-1",
+      json!({ "user.label.incus-compose.service": "empty", "volatile.uuid": "u-empty" }),
+    );
+    fake.stop_instance("app", "empty-1");
+    c.poll_once().await;
+    fake.requests();
+    c.poll_once().await;
+    assert!(
+      fake
+        .requests()
+        .iter()
+        .all(|r| !r.contains("empty-1/console")),
+      "empty stopped container should not be re-polled"
+    );
+
+    // Cleanup only runs once cleanup_interval has elapsed, even with no writes.
+    let stale_dir = fake.path("root/incus/logs/stale");
+    std::fs::create_dir_all(&stale_dir).unwrap();
+    std::fs::write(stale_dir.join("old-1.log"), "old\n").unwrap();
+    c.config.retention = Duration::ZERO;
+    c.cleanup_interval = Duration::from_secs(3600);
+    c.poll_once().await;
+    assert!(stale_dir.exists());
+
+    c.cleanup_interval = Duration::ZERO;
+    c.poll_once().await;
+    assert!(!stale_dir.exists());
   }
 
   #[tokio::test]
@@ -1309,6 +1507,18 @@ mod tests {
     assert_eq!(
       read_stored(&fake, "app", "web-1"),
       ["first", "half-line"]
+    );
+
+    // Partial-only poll (no newline at all) also survives restart.
+    fake.write_console("app", "web-1", b"only-partial-");
+    c2.poll_once().await;
+    drop(c2);
+    let mut c3 = Collector::new(LogStorageConfig::from_config());
+    fake.write_console("app", "web-1", b"done\r\n");
+    c3.poll_once().await;
+    assert_eq!(
+      read_stored(&fake, "app", "web-1"),
+      ["first", "half-line", "only-partial-done"]
     );
   }
 
@@ -1463,6 +1673,10 @@ mod tests {
       vec!["a\u{FFFD}b"]
     );
 
+    // 2000-byte line is well below 64 KiB and must not be split.
+    let med = format!("{}\n", "m".repeat(2000));
+    assert_eq!(s.push(med.as_bytes()), vec!["m".repeat(2000)]);
+
     let mut long = vec![b'x'; MAX_LINE_BYTES - 1];
     long.extend_from_slice("€tail\n".as_bytes());
     let parts = s.push(&long);
@@ -1580,6 +1794,35 @@ mod tests {
         "t1"
       ),
       b"only-after-poll\r\n"
+    );
+    // Repeated identical line: fast path at bytes_read keeps the 2nd
+    // occurrence, whereas falling through to rfind_slice would drop it.
+    let mut rep = RunningCursor {
+      uuid: "u1".into(),
+      last_used_at: "t1".into(),
+      bytes_read: 0,
+      tail_hex: String::new(),
+    };
+    rep.advance(b"ping\r\n");
+    assert_eq!(
+      stopped_unread_slice(
+        b"ping\r\nping\r\n",
+        Some(&rep),
+        "u1",
+        "t1"
+      ),
+      b"ping\r\n"
+    );
+    // Overflow where bytes_read > bytes.len() and bytes == tail -> empty.
+    rep.bytes_read = 100;
+    assert_eq!(
+      stopped_unread_slice(b"ping\r\n", Some(&rep), "u1", "t1"),
+      b""
+    );
+    // Shorter than tail -> returns all.
+    assert_eq!(
+      stopped_unread_slice(b"hi\r\n", Some(&rep), "u1", "t1"),
+      b"hi\r\n"
     );
     // New run -> returns all.
     assert_eq!(

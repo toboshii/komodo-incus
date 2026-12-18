@@ -542,17 +542,78 @@ mod tests {
 
   #[test]
   fn timestamps_format_and_split() {
-    let ts = format_timestamp(
-      UNIX_EPOCH + Duration::new(1_797_493_091, 540_474_754),
-    );
-    assert_eq!(ts, "2026-12-17T07:38:11.540474754Z");
-    assert_eq!(ts.len(), TIMESTAMP_LEN);
+    for (secs, nanos, expected) in [
+      (0, 0, "1970-01-01T00:00:00.000000000Z"),
+      (951_825_601, 0, "2000-02-29T12:00:01.000000000Z"),
+      (1_768_435_200, 1, "2026-01-15T00:00:00.000000001Z"),
+      (1_772_236_800, 0, "2026-02-28T00:00:00.000000000Z"),
+      (1_797_493_091, 540_474_754, "2026-12-17T07:38:11.540474754Z"),
+    ] {
+      let ts =
+        format_timestamp(UNIX_EPOCH + Duration::new(secs, nanos));
+      assert_eq!(ts, expected);
+      assert_eq!(ts.len(), TIMESTAMP_LEN);
+    }
+    let ts = "2026-12-17T07:38:11.540474754Z";
     let stored = format!("{ts} hello world");
-    assert_eq!(
-      split_stored_line(&stored),
-      (ts.as_str(), "hello world")
+    assert_eq!(split_stored_line(&stored), (ts, "hello world"));
+    for raw in [
+      "plain line",
+      "2026-12-17T07:38:11.540474754Z",
+      "2026-12-17T07:38:11.540474754X hi",
+      "2026-12-17 07:38:11.540474754Z hi",
+    ] {
+      assert_eq!(split_stored_line(raw), ("", raw));
+    }
+  }
+
+  #[tokio::test]
+  async fn cursor_advance_and_config_bounds() {
+    let mut c = RunningCursor {
+      uuid: "u".into(),
+      last_used_at: "t".into(),
+      bytes_read: 0,
+      tail_hex: String::new(),
+    };
+    c.advance(b"");
+    assert_eq!(c.bytes_read, 0);
+    // Small chunks summing >64 bytes keep exact last 64 bytes.
+    c.advance(&[b'a'; 40]);
+    c.advance(&[b'b'; 40]);
+    assert_eq!(c.bytes_read, 80);
+    let tail = hex::decode(&c.tail_hex).unwrap();
+    assert_eq!(tail.len(), 64);
+    assert_eq!(&tail[..24], &[b'a'; 24]);
+    assert_eq!(&tail[24..], &[b'b'; 40]);
+    // Single chunk >=64 bytes replaces tail with last 64 bytes.
+    c.advance(&[vec![b'c'; 30], vec![b'd'; 64]].concat());
+    assert_eq!(c.bytes_read, 174);
+    assert_eq!(hex::decode(&c.tail_hex).unwrap(), vec![b'd'; 64]);
+
+    let _fake = crate::incus::fake::FakeIncus::with_config(
+      "incus-logs-cfg-bounds",
+      |cfg| {
+        cfg.incus_log_max_size_mb = 0;
+        cfg.incus_log_max_files = 0;
+        cfg.incus_log_retention_days = u64::MAX;
+      },
     );
-    assert_eq!(split_stored_line("plain line"), ("", "plain line"));
+    let sc = LogStorageConfig::from_config();
+    assert_eq!(sc.max_file_bytes, 1024 * 1024);
+    assert_eq!(sc.max_files, 1);
+    assert_eq!(sc.retention, Duration::from_secs(u64::MAX));
+    drop(_fake);
+
+    let _fake2 = crate::incus::fake::FakeIncus::with_config(
+      "incus-logs-cfg-sat",
+      |cfg| {
+        cfg.incus_log_max_size_mb = u64::MAX;
+      },
+    );
+    assert_eq!(
+      LogStorageConfig::from_config().max_file_bytes,
+      u64::MAX
+    );
   }
 
   #[test]
@@ -737,6 +798,39 @@ mod tests {
     assert!(!cfg.root.join("gone-proj").exists());
     assert!(state.instances.contains_key("active-proj/web-1"));
     assert!(!state.instances.contains_key("gone-proj/old-1"));
+
+    // Non-expired inactive file and empty active project dir are kept.
+    cfg.retention = Duration::from_secs(3600);
+    append_lines(
+      &cfg,
+      "recent-gone",
+      "old-1",
+      ts,
+      &["keep-recent".into()],
+    )
+    .unwrap();
+    let empty_active = cfg.root.join("empty-active");
+    ensure_private_dir(&empty_active).unwrap();
+    let active_projects = HashSet::from([
+      String::from("active-proj"),
+      String::from("empty-active"),
+    ]);
+    cleanup_old_logs(
+      &cfg,
+      &active_keys,
+      &active_projects,
+      &mut state,
+    )
+    .unwrap();
+    assert!(cfg.root.join("recent-gone/old-1.log").is_file());
+    assert!(empty_active.is_dir());
+
+    // parse_log_filename rejects malformed names.
+    for bad in
+      [".log", ".log.1", "app.log.", "app.log.abc", "notes.txt"]
+    {
+      assert_eq!(parse_log_filename(bad), None, "{bad}");
+    }
   }
 
   #[test]

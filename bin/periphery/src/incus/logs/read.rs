@@ -738,8 +738,15 @@ mod tests {
       "api-1",
       json!({ "user.label.incus-compose.service": "api", "volatile.uuid": "u-api" }),
     );
+    // Helper instance in owned project must be excluded.
+    fake.instance(
+      "app",
+      "temp-1",
+      json!({ "user.incus-compose.temp": "true", "volatile.uuid": "u-temp" }),
+    );
     fake.write_console("app", "web-1", b"web-hello\r\nweb-err\r\n");
     fake.write_console("app", "api-1", b"api-ok\r\n");
+    fake.write_console("app", "temp-1", b"temp-noise\r\n");
 
     let mut c = Collector::new(LogStorageConfig::from_config());
     c.poll_once().await;
@@ -756,6 +763,47 @@ mod tests {
     assert!(all.success);
     assert!(all.stdout.contains("app-web-1  | web-hello"));
     assert!(all.stdout.contains("app-api-1  | api-ok"));
+    assert!(!all.stdout.contains("temp-noise"));
+
+    // Compose search: service filter, And, invert, timestamps, missing, foreign.
+    let sc = search_compose_log(GetComposeLogSearch {
+      project: "app".into(),
+      services: vec!["web".into()],
+      terms: vec!["web".into(), "err".into()],
+      combinator: SearchCombinator::And,
+      invert: false,
+      timestamps: true,
+    })
+    .await
+    .unwrap();
+    assert!(sc.success && sc.stdout.lines().count() == 1);
+    assert!(
+      sc.stdout.contains("app-web-1  | ")
+        && sc.stdout.contains("Z web-err")
+    );
+
+    let sc_missing = search_compose_log(GetComposeLogSearch {
+      project: "nope".into(),
+      services: vec![],
+      terms: vec!["x".into()],
+      combinator: SearchCombinator::Or,
+      invert: false,
+      timestamps: false,
+    })
+    .await
+    .unwrap();
+    assert_eq!(sc_missing.stdout, "");
+
+    search_compose_log(GetComposeLogSearch {
+      project: "foreign".into(),
+      services: vec![],
+      terms: vec!["x".into()],
+      combinator: SearchCombinator::Or,
+      invert: false,
+      timestamps: false,
+    })
+    .await
+    .unwrap_err();
 
     let one = get_compose_log(GetComposeLog {
       project: "app".into(),
@@ -806,6 +854,40 @@ mod tests {
     .await
     .unwrap();
     assert_eq!(cs.stdout, "web-err\n");
+
+    // Empty terms match everything (and invert matches nothing).
+    let cs_empty = search_container_log(GetContainerLogSearch {
+      name: "app-web-1".into(),
+      terms: vec![],
+      combinator: SearchCombinator::Or,
+      invert: false,
+      timestamps: false,
+    })
+    .await
+    .unwrap();
+    assert_eq!(cs_empty.stdout, "web-hello\nweb-err\n");
+    let cs_empty_inv = search_container_log(GetContainerLogSearch {
+      name: "app-web-1".into(),
+      terms: vec![],
+      combinator: SearchCombinator::Or,
+      invert: true,
+      timestamps: false,
+    })
+    .await
+    .unwrap();
+    assert_eq!(cs_empty_inv.stdout, "");
+
+    // Missing container search returns Log::error.
+    let cs_miss = search_container_log(GetContainerLogSearch {
+      name: "nope-web-1".into(),
+      terms: vec!["x".into()],
+      combinator: SearchCombinator::Or,
+      invert: false,
+      timestamps: false,
+    })
+    .await
+    .unwrap();
+    assert!(!cs_miss.success);
 
     let bad_re = search_compose_log(GetComposeLogSearch {
       project: "app".into(),
@@ -874,17 +956,24 @@ mod tests {
       "web-1",
       json!({ "user.label.incus-compose.service": "web", "volatile.uuid": "u-web" }),
     );
+    fake.instance(
+      "app",
+      "api-1",
+      json!({ "user.label.incus-compose.service": "api", "volatile.uuid": "u-api" }),
+    );
     fake.write_console("app", "web-1", b"before-destroy\r\n");
+    fake.write_console("app", "api-1", b"api-before-destroy\r\n");
 
     let mut c = Collector::new(LogStorageConfig::from_config());
     c.poll_once().await;
 
-    // Destroy container (project and record stay, as `down` does).
+    // Destroy containers (project and record stay, as `down` does).
     fake.remove_instance("app", "web-1");
+    fake.remove_instance("app", "api-1");
 
     let stack_log = get_compose_log(GetComposeLog {
       project: "app".into(),
-      services: vec![],
+      services: vec!["web".into()],
       tail: 50,
       timestamps: false,
     })
@@ -893,7 +982,7 @@ mod tests {
     assert_eq!(stack_log.stdout, "app-web-1  | before-destroy\n");
 
     let cont_log = get_container_log(GetContainerLog {
-      name: "app-web-1".into(),
+      name: "u-web".into(),
       tail: 50,
       timestamps: false,
     })
@@ -1089,18 +1178,53 @@ mod tests {
       LogTarget {
         incus_project: "app".into(),
         instance_name: "web-1".into(),
-        label: "app-web-1".into(),
+        label: "app-worker-1".into(),
       },
     ];
     assert_eq!(
       read_compose_tail(&cfg, &targets, 10, false).unwrap(),
-      "app-web-1  | web-first\napp-api-1  | api-second\napp-web-1  | web-third\n"
+      "app-worker-1  | web-first\napp-api-1     | api-second\napp-worker-1  | web-third\n"
     );
     assert_eq!(
       read_compose_tail(&cfg, &targets, 10, true).unwrap(),
-      "app-web-1  | 2026-12-17T00:00:01.000000000Z web-first\n\
-       app-api-1  | 2026-12-17T00:00:02.000000000Z api-second\n\
-       app-web-1  | 2026-12-17T00:00:03.000000000Z web-third\n"
+      "app-worker-1  | 2026-12-17T00:00:01.000000000Z web-first\n\
+       app-api-1     | 2026-12-17T00:00:02.000000000Z api-second\n\
+       app-worker-1  | 2026-12-17T00:00:03.000000000Z web-third\n"
+    );
+
+    // Tail and search span rotated files (.log.2 -> .log.1 -> .log) in order.
+    let rot_cfg = LogStorageConfig {
+      root: test_dir("incus-logs-rot-read").join("logs"),
+      max_file_bytes: 50,
+      max_files: 3,
+      retention: Duration::from_secs(60),
+    };
+    for n in 1..=3 {
+      let ts = format!("2026-12-17T00:00:0{n}.000000000Z");
+      append_lines(
+        &rot_cfg,
+        "app",
+        "web-1",
+        &ts,
+        &[format!("rot-batch-{n}-padding-padding")],
+      )
+      .unwrap();
+    }
+    assert_eq!(
+      read_container_tail(&rot_cfg, "app", "web-1", 10, false)
+        .unwrap(),
+      "rot-batch-1-padding-padding\nrot-batch-2-padding-padding\nrot-batch-3-padding-padding\n"
+    );
+    let m = LogMatcher::new(
+      &["batch-[13]".into()],
+      SearchCombinator::Or,
+      false,
+    )
+    .unwrap();
+    assert_eq!(
+      read_container_search(&rot_cfg, "app", "web-1", &m, false)
+        .unwrap(),
+      "rot-batch-1-padding-padding\nrot-batch-3-padding-padding\n"
     );
   }
 
