@@ -42,6 +42,9 @@ impl Resolve<crate::api::Args> for GetComposeLog {
     self,
     _: &crate::api::Args,
   ) -> anyhow::Result<Log> {
+    if crate::incus::enabled() {
+      return crate::incus::logs::get_compose_log(self).await;
+    }
     let GetComposeLog {
       project,
       services,
@@ -79,6 +82,9 @@ impl Resolve<crate::api::Args> for GetComposeLogSearch {
     self,
     _: &crate::api::Args,
   ) -> anyhow::Result<Log> {
+    if crate::incus::enabled() {
+      return crate::incus::logs::search_compose_log(self).await;
+    }
     let GetComposeLogSearch {
       project,
       services,

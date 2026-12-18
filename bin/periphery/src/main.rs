@@ -70,7 +70,9 @@ async fn app() -> anyhow::Result<()> {
       .expect("Failed to install default crypto provider");
 
     stats::spawn_polling_thread();
-    if !incus::enabled() {
+    if incus::enabled() {
+      incus::logs::spawn_collector();
+    } else {
       docker::stats::spawn_polling_thread();
     }
 

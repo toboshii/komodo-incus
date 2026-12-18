@@ -18,7 +18,7 @@ use zeroize::Zeroizing;
 /// rather than derived from the config type, which doesn't
 /// serialize. `secrets`, `git_providers` and `image_registries` are
 /// only read from config files.
-const FIELDS: [&str; 42] = [
+const FIELDS: [&str; 45] = [
   "private_key",
   "onboarding_key",
   "core_public_keys",
@@ -43,6 +43,9 @@ const FIELDS: [&str; 42] = [
   "incus_compose_path",
   "incus_sidecar_url",
   "incus_helper_version",
+  "incus_log_max_size_mb",
+  "incus_log_max_files",
+  "incus_log_retention_days",
   "health_file",
   "logging.level",
   "logging.stdio",
@@ -303,6 +306,9 @@ mod tests {
     "PERIPHERY_INCUS_COMPOSE_PATH" = "/env/incus-compose" => |c| c.incus_compose_path == "/env/incus-compose";
     "PERIPHERY_INCUS_SIDECAR_URL" = "https://10.0.0.1:8443" => |c| c.incus_sidecar_url == "https://10.0.0.1:8443";
     "PERIPHERY_INCUS_HELPER_VERSION" = "1.4.2" => |c| c.incus_helper_version == "1.4.2";
+    "PERIPHERY_INCUS_LOG_MAX_SIZE_MB" = "25" => |c| c.incus_log_max_size_mb == 25;
+    "PERIPHERY_INCUS_LOG_MAX_FILES" = "5" => |c| c.incus_log_max_files == 5;
+    "PERIPHERY_INCUS_LOG_RETENTION_DAYS" = "14" => |c| c.incus_log_retention_days == 14;
     "PERIPHERY_HEALTH_FILE" = "/tmp/env-healthy" => |c| c.health_file.as_deref() == Some(Path::new("/tmp/env-healthy"));
     "PERIPHERY_LOGGING_LEVEL" = "debug" => |c| c.logging.level == LogLevel::Debug;
     "PERIPHERY_LOGGING_STDIO" = "json" => |c| c.logging.stdio == StdioLogMode::Json;

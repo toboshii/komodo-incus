@@ -1,10 +1,12 @@
 //! Whole requests against the fake Incus host ([super::fake]): what
 //! runs, what is refused, and what a failure leaves.
 
-use komodo_client::entities::{SystemCommand, update::Log};
+use komodo_client::entities::{
+  SearchCombinator, SystemCommand, update::Log,
+};
 use mogh_resolver::Resolve;
 use periphery_client::api::{
-  DeployStackResponse, compose::*, docker::PruneImages,
+  DeployStackResponse, compose::*, container::*, docker::PruneImages,
   poll::PollStatus,
 };
 use serde_json::json;
@@ -690,6 +692,55 @@ async fn requests_go_to_incus() {
   );
   let log = PruneImages {}.resolve(&args).await.unwrap();
   assert!(log.stdout.contains("Nothing was done"), "{log:#?}");
+
+  // All four log resolvers route to Incus stored logs.
+  std::fs::create_dir_all(fake.path("root/incus/logs/app")).unwrap();
+  fake.set(
+    "root/incus/logs/app/web-1.log",
+    "2026-12-17T00:00:01.000000000Z hello-web\n",
+  );
+  let log = GetComposeLog {
+    project: String::from("app"),
+    services: Vec::new(),
+    tail: 50,
+    timestamps: false,
+  }
+  .resolve(&args)
+  .await
+  .unwrap();
+  assert!(log.stdout.contains("app-web-1  | hello-web"), "{log:#?}");
+  let log = GetComposeLogSearch {
+    project: String::from("app"),
+    services: Vec::new(),
+    terms: vec![String::from("hello")],
+    combinator: SearchCombinator::Or,
+    invert: false,
+    timestamps: false,
+  }
+  .resolve(&args)
+  .await
+  .unwrap();
+  assert!(log.stdout.contains("app-web-1  | hello-web"), "{log:#?}");
+  let log = GetContainerLog {
+    name: String::from("app-web-1"),
+    tail: 50,
+    timestamps: false,
+  }
+  .resolve(&args)
+  .await
+  .unwrap();
+  assert_eq!(log.stdout, "hello-web\n");
+  let log = GetContainerLogSearch {
+    name: String::from("app-web-1"),
+    terms: vec![String::from("hello")],
+    combinator: SearchCombinator::Or,
+    invert: false,
+    timestamps: false,
+  }
+  .resolve(&args)
+  .await
+  .unwrap();
+  assert_eq!(log.stdout, "hello-web\n");
 
   // Not the whole poll: it makes Periphery's key, and asks the
   // internet for the public IP.

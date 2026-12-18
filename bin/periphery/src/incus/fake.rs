@@ -6,14 +6,17 @@
 use std::{
   cell::{Cell, RefCell},
   ffi::OsString,
+  io::Write,
   path::Path,
   sync::Arc,
+  time::Duration,
 };
 
 use axum::{
   Router,
   body::Bytes,
-  http::{Method, StatusCode, Uri},
+  http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header},
+  response::IntoResponse,
 };
 use komodo_client::entities::{
   config::periphery::PeripheryConfig,
@@ -64,7 +67,7 @@ impl FakeIncus {
     change: impl FnOnce(&mut PeripheryConfig),
   ) -> FakeIncus {
     let dir = Arc::new(test_dir(name));
-    for sub in ["projects", "instances", "app"] {
+    for sub in ["projects", "instances", "consoles", "app"] {
       std::fs::create_dir(dir.join(sub)).unwrap();
     }
     // A link, not a copy: running a file just written can fail, when
@@ -170,10 +173,84 @@ impl FakeIncus {
         "status": "Running",
         "status_code": 103,
         "created_at": "2026-12-17T07:38:11.5Z",
+        "last_used_at": "2026-12-17T07:38:12.000000000Z",
         "config": config,
       })
       .to_string(),
     );
+  }
+
+  /// Appends output to an instance's running ring buffer and its
+  /// cumulative `console.log`, as Incus 7.7 OCI containers do.
+  pub fn write_console(
+    &self,
+    project: &str,
+    name: &str,
+    bytes: &[u8],
+  ) {
+    let dir = self.dir.join("consoles").join(project);
+    std::fs::create_dir_all(&dir).unwrap();
+    for ext in ["buf", "log"] {
+      let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join(format!("{name}.{ext}")))
+        .unwrap();
+      f.write_all(bytes).unwrap();
+    }
+  }
+
+  /// Replaces the running ring buffer and cumulative `console.log`
+  /// separately, to simulate a >128 KiB ring-buffer overflow.
+  pub fn set_console_raw(
+    &self,
+    project: &str,
+    name: &str,
+    buf: &[u8],
+    file: &[u8],
+  ) {
+    let dir = self.dir.join("consoles").join(project);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(format!("{name}.buf")), buf).unwrap();
+    std::fs::write(dir.join(format!("{name}.log")), file).unwrap();
+  }
+
+  pub fn stop_instance(&self, project: &str, name: &str) {
+    let path = self.dir.join("instances").join(project).join(name);
+    let mut inst: Value =
+      serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    inst["status"] = json!("Stopped");
+    inst["status_code"] = json!(102);
+    std::fs::write(path, inst.to_string()).unwrap();
+  }
+
+  pub fn set_instance_uuid(
+    &self,
+    project: &str,
+    name: &str,
+    uuid: &str,
+    last_used_at: &str,
+  ) {
+    let path = self.dir.join("instances").join(project).join(name);
+    let mut inst: Value =
+      serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    inst["config"]["volatile.uuid"] = json!(uuid);
+    inst["last_used_at"] = json!(last_used_at);
+    std::fs::write(path, inst.to_string()).unwrap();
+  }
+
+  pub fn remove_instance(&self, project: &str, name: &str) {
+    let _ = std::fs::remove_file(
+      self.dir.join("instances").join(project).join(name),
+    );
+  }
+
+  /// Every HTTP request received by FakeIncus since the last call.
+  pub fn requests(&self) -> Vec<String> {
+    let path = self.dir.join("requests");
+    let raw = std::fs::read_to_string(&path).unwrap_or_default();
+    let _ = std::fs::write(&path, "");
+    raw.lines().map(str::to_string).collect()
   }
 
   pub fn service(&self, project: &str, service: &str) {
@@ -269,13 +346,21 @@ async fn answer(
   method: Method,
   uri: Uri,
   body: &[u8],
-) -> (StatusCode, String) {
+) -> axum::response::Response {
+  if let Ok(mut f) = std::fs::OpenOptions::new()
+    .create(true)
+    .append(true)
+    .open(dir.join("requests"))
+  {
+    let _ = writeln!(f, "{method} {uri}");
+  }
   let ok = |metadata: Value| {
     (
       StatusCode::OK,
       json!({ "type": "sync", "error": "", "metadata": metadata })
         .to_string(),
     )
+      .into_response()
   };
   let error = |status: StatusCode, error: &str| {
     (
@@ -283,6 +368,7 @@ async fn answer(
       json!({ "type": "error", "error": error, "metadata": null })
         .to_string(),
     )
+      .into_response()
   };
   let query = uri.query().unwrap_or_default();
   let path = uri.path();
@@ -428,7 +514,6 @@ async fn answer(
       }
     }
     ("DELETE", ["1.0", "networks", name]) => {
-      use std::io::Write;
       let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -436,6 +521,75 @@ async fn answer(
         .unwrap();
       writeln!(file, "{name}").unwrap();
       ok(json!({}))
+    }
+    ("GET", ["1.0", "instances", name, "console"]) => {
+      let project = query
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("project="))
+        .unwrap_or("default");
+      let slow = dir.join(format!("console-slow-{project}-{name}"));
+      if let Ok(ms) = std::fs::read_to_string(&slow) {
+        let ms = ms.trim().parse::<u64>().unwrap_or(500);
+        tokio::time::sleep(Duration::from_millis(ms)).await;
+      }
+      if dir.join(format!("console-404-{project}-{name}")).exists() {
+        return error(StatusCode::NOT_FOUND, "Instance not found");
+      }
+      let err500 = dir.join(format!("console-500-{project}-{name}"));
+      if let Ok(msg) = std::fs::read_to_string(&err500) {
+        let msg = if msg.trim().is_empty() {
+          "console error"
+        } else {
+          msg.trim()
+        };
+        return error(StatusCode::INTERNAL_SERVER_ERROR, msg);
+      }
+      let inst_path = dir.join("instances").join(project).join(name);
+      let Ok(raw_inst) = std::fs::read(&inst_path) else {
+        return error(StatusCode::NOT_FOUND, "Instance not found");
+      };
+      let inst: Value = serde_json::from_slice(&raw_inst).unwrap();
+      let stopped = inst["status_code"].as_u64() == Some(102);
+      let console_dir = dir.join("consoles").join(project);
+      let mut headers = HeaderMap::new();
+      if stopped {
+        let bytes =
+          std::fs::read(console_dir.join(format!("{name}.log")))
+            .unwrap_or_default();
+        headers.insert(
+          header::CONTENT_TYPE,
+          HeaderValue::from_static("application/octet-stream"),
+        );
+        let disp = format!(
+          "inline;filename=/var/log/incus/{project}_{name}/console.log"
+        );
+        headers.insert(
+          header::CONTENT_DISPOSITION,
+          HeaderValue::from_str(&disp).unwrap(),
+        );
+        (StatusCode::OK, headers, bytes).into_response()
+      } else {
+        let buf_path = console_dir.join(format!("{name}.buf"));
+        let bytes = std::fs::read(&buf_path).unwrap_or_default();
+        if bytes.is_empty() {
+          headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+          );
+          (StatusCode::OK, headers, Vec::<u8>::new()).into_response()
+        } else {
+          let _ = std::fs::write(&buf_path, b"");
+          headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/octet-stream"),
+          );
+          headers.insert(
+            header::CONTENT_DISPOSITION,
+            HeaderValue::from_static("inline;filename="),
+          );
+          (StatusCode::OK, headers, bytes).into_response()
+        }
+      }
     }
     ("GET", ["1.0", "images"]) => {
       if !query.contains("recursion=1")

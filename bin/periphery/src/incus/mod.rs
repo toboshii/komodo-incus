@@ -18,6 +18,7 @@ use crate::{
 pub mod compose;
 pub mod host;
 pub mod lists;
+pub mod logs;
 
 mod client;
 #[cfg(test)]
@@ -91,14 +92,15 @@ fn check_supported_by_incus(
     | CommitCorePublicKeyRotation
     | AbortCorePublicKeyRotation => return Ok(()),
     // These have an Incus branch.
-    ComposePull | ComposeUp | ComposeExecution | PruneImages => {
-      return Ok(());
-    }
-    GetComposeLog
+    ComposePull
+    | ComposeUp
+    | ComposeExecution
+    | PruneImages
+    | GetComposeLog
     | GetComposeLogSearch
     | GetContainerLog
     | GetContainerLogSearch => {
-      "Container logs are not supported yet on an Incus Server."
+      return Ok(());
     }
     CreateContainerExecTerminal => {
       "Container terminals are not supported yet on an Incus Server."
@@ -133,6 +135,10 @@ mod tests {
       CancelDeploy,
       // Daily on every Server by default: does nothing.
       PruneImages,
+      GetComposeLog,
+      GetComposeLogSearch,
+      GetContainerLog,
+      GetContainerLogSearch,
     ] {
       check_supported_by_incus(request).unwrap();
     }
@@ -148,7 +154,6 @@ mod tests {
       DeploySwarmStack,
       Build,
       GetLatestImageDigest,
-      GetComposeLog,
       CreateContainerExecTerminal,
       CreateContainerAttachTerminal,
     ] {
@@ -161,13 +166,6 @@ mod tests {
   fn a_refusal_says_what_is_missing() {
     use PeripheryRequestVariant::*;
     for (request, reason) in [
-      (GetComposeLog, "Container logs are not supported yet"),
-      (GetComposeLogSearch, "Container logs are not supported yet"),
-      (GetContainerLog, "Container logs are not supported yet"),
-      (
-        GetContainerLogSearch,
-        "Container logs are not supported yet",
-      ),
       (
         CreateContainerExecTerminal,
         "Container terminals are not supported yet",

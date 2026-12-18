@@ -151,6 +151,24 @@ incus_sidecar_url = ""
 ## Default: empty, incus-compose uses the images of its version.
 incus_helper_version = ""
 
+## Maximum size in MiB of each collected Incus container log file before it is rotated.
+## Only used with container_runtime = "incus".
+## Env: PERIPHERY_INCUS_LOG_MAX_SIZE_MB
+## Default: 10
+incus_log_max_size_mb = 10
+
+## Maximum number of log files kept per Incus container (the active file plus rotated backups).
+## Only used with container_runtime = "incus".
+## Env: PERIPHERY_INCUS_LOG_MAX_FILES
+## Default: 3
+incus_log_max_files = 3
+
+## Days to keep stored log files of Incus containers and projects that no longer exist before removing them.
+## Only used with container_runtime = "incus".
+## Env: PERIPHERY_INCUS_LOG_RETENTION_DAYS
+## Default: 7
+incus_log_retention_days = 7
+
 ## Optional. Only include mounts at specific paths in the disk report.
 ## Example: include_disk_mounts = ["/mnt/include/1", "/mnt/include/2"]
 ## Env: PERIPHERY_INCLUDE_DISK_MOUNTS
