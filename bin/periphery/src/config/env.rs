@@ -18,7 +18,7 @@ use zeroize::Zeroizing;
 /// rather than derived from the config type, which doesn't
 /// serialize. `secrets`, `git_providers` and `image_registries` are
 /// only read from config files.
-const FIELDS: [&str; 37] = [
+const FIELDS: [&str; 42] = [
   "private_key",
   "onboarding_key",
   "core_public_keys",
@@ -38,6 +38,11 @@ const FIELDS: [&str; 37] = [
   "stats_polling_rate",
   "container_stats_polling_rate",
   "legacy_compose_cli",
+  "container_runtime",
+  "incus_socket",
+  "incus_compose_path",
+  "incus_sidecar_url",
+  "incus_helper_version",
   "health_file",
   "logging.level",
   "logging.stdio",
@@ -202,6 +207,7 @@ mod tests {
     Timelength,
     config::periphery::{CliArgs, PeripheryConfig},
     logger::{LogLevel, StdioLogMode},
+    server::ContainerRuntime,
   };
 
   use super::{
@@ -292,6 +298,11 @@ mod tests {
     "PERIPHERY_STATS_POLLING_RATE" = "10-sec" => |c| c.stats_polling_rate == Timelength::TenSeconds;
     "PERIPHERY_CONTAINER_STATS_POLLING_RATE" = "1-min" => |c| c.container_stats_polling_rate == Timelength::OneMinute;
     "PERIPHERY_LEGACY_COMPOSE_CLI" = "true" => |c| c.legacy_compose_cli;
+    "PERIPHERY_CONTAINER_RUNTIME" = "incus" => |c| c.container_runtime == ContainerRuntime::Incus;
+    "PERIPHERY_INCUS_SOCKET" = "/env/incus.socket" => |c| c.incus_socket == Path::new("/env/incus.socket");
+    "PERIPHERY_INCUS_COMPOSE_PATH" = "/env/incus-compose" => |c| c.incus_compose_path == "/env/incus-compose";
+    "PERIPHERY_INCUS_SIDECAR_URL" = "https://10.0.0.1:8443" => |c| c.incus_sidecar_url == "https://10.0.0.1:8443";
+    "PERIPHERY_INCUS_HELPER_VERSION" = "1.4.2" => |c| c.incus_helper_version == "1.4.2";
     "PERIPHERY_HEALTH_FILE" = "/tmp/env-healthy" => |c| c.health_file.as_deref() == Some(Path::new("/tmp/env-healthy"));
     "PERIPHERY_LOGGING_LEVEL" = "debug" => |c| c.logging.level == LogLevel::Debug;
     "PERIPHERY_LOGGING_STDIO" = "json" => |c| c.logging.stdio == StdioLogMode::Json;

@@ -18,6 +18,11 @@ import ListPagination from "@/components/list-pagination";
 import DockerBatchExecutions from "@/components/docker/batch-executions";
 import { containerColumns } from "@/components/docker/container-columns";
 import { dockerSelectKey } from "@/lib/docker-selection";
+import {
+  hasSelectableContainers,
+  incusServerIds,
+  selectableContainerKeys,
+} from "@/lib/server-runtime";
 
 const CONTAINER_SORT_KEYS = Object.values(Types.ContainerSortBy);
 
@@ -64,16 +69,26 @@ export default function Containers() {
   // A stable empty list while loading, for the table memo below.
   const containers = useMemo(() => containersData ?? [], [containersData]);
 
-  // The rows of the page shown only (lib/docker-selection.ts): the
-  // pages are fetched by Core, so rows picked on another page (or
-  // before a filter changed) aren't shown, and a batch action must not
-  // run on them.
+  const servers = useRead("ListServers", { limit: 0 }).data;
+  const incusServers = useMemo(() => incusServerIds(servers), [servers]);
+  const hasSelectable = useMemo(
+    () => hasSelectableContainers(containers, incusServers),
+    [containers, incusServers],
+  );
+
+  // The selectable (non-Incus) rows of the page shown only
+  // (lib/docker-selection.ts): the pages are fetched by Core, so rows
+  // picked on another page (or before a filter changed) aren't shown,
+  // and Periphery refuses container actions on Incus Servers.
   const rowKeys = useMemo(
     () =>
-      containers.map(({ server_id, name }) => dockerSelectKey(server_id, name)),
-    [containers],
+      selectableContainerKeys(containers, incusServers, dockerSelectKey),
+    [containers, incusServers],
   );
-  const selectionState = useDockerSelectionState("Container", rowKeys);
+  const selectionState = useDockerSelectionState(
+    "Container",
+    hasSelectable ? rowKeys : undefined,
+  );
 
   const Table = useMemo(() => {
     return (
@@ -94,15 +109,25 @@ export default function Containers() {
               : {},
           );
         }}
-        selectOptions={{
-          selectKey: ({ server_id, name }) => dockerSelectKey(server_id, name),
-          state: selectionState,
-        }}
+        selectOptions={
+          hasSelectable
+            ? {
+                selectKey: ({ server_id, name }) =>
+                  dockerSelectKey(server_id, name),
+                state: selectionState,
+                canSelectRow: (row) =>
+                  Boolean(
+                    incusServers &&
+                      !incusServers.has(row.original.server_id ?? ""),
+                  ),
+              }
+            : undefined
+        }
         // Sorted by Core (`ContainerSortBy`), no sortFn of its own.
         columns={containerColumns({ withServer: true })}
       />
     );
-  }, [containers, selectionState]);
+  }, [containers, hasSelectable, incusServers, selectionState]);
 
   return (
     <Page
@@ -117,7 +142,7 @@ export default function Containers() {
             value={selectedServers}
             onChange={setSelectedServers}
           />
-          <DockerBatchExecutions type="Container" />
+          {hasSelectable && <DockerBatchExecutions type="Container" />}
           <SearchInput value={search} onSearch={setSearch} />
           <TagsFilter />
           <ListPagination

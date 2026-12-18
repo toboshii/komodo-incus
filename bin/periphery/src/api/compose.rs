@@ -231,6 +231,9 @@ impl Resolve<crate::api::Args> for ComposePull {
     self,
     args: &crate::api::Args,
   ) -> anyhow::Result<ComposePullResponse> {
+    if crate::incus::enabled() {
+      return crate::incus::compose::pull(self, args).await;
+    }
     let ComposePull {
       mut stack,
       repo,
@@ -351,6 +354,9 @@ impl Resolve<crate::api::Args> for ComposeUp {
     self,
     args: &crate::api::Args,
   ) -> anyhow::Result<DeployStackResponse> {
+    if crate::incus::enabled() {
+      return crate::incus::compose::up(self, args).await;
+    }
     let ComposeUp {
       mut stack,
       repo,
@@ -677,6 +683,9 @@ impl Resolve<crate::api::Args> for ComposeExecution {
     self,
     args: &crate::api::Args,
   ) -> anyhow::Result<Log> {
+    if crate::incus::enabled() {
+      return Ok(crate::incus::compose::execute(self).await);
+    }
     let ComposeExecution { project, command } = self;
     let docker_compose = docker_compose();
     let log = run_komodo_standard_command(

@@ -147,6 +147,8 @@ fn stack_lifecycle_state(
     StackState::Dead
   } else if all(ContainerStateStatusEnum::Removing) {
     StackState::Removing
+  } else if all(ContainerStateStatusEnum::Empty) {
+    StackState::Unknown
   } else {
     // Mix of states
     StackState::Unhealthy
@@ -480,6 +482,44 @@ mod tests {
     assert_eq!(
       states(&[], &services, &containers),
       (StackState::Stopped, StackState::Stopped)
+    );
+  }
+
+  #[test]
+  fn all_unknown_is_unknown() {
+    let services = [service("web"), service("db")];
+    let containers = [
+      container(
+        "stack-web-1",
+        ContainerStateStatusEnum::Empty,
+        HealthStatusEnum::None,
+      ),
+      container(
+        "stack-db-1",
+        ContainerStateStatusEnum::Empty,
+        HealthStatusEnum::None,
+      ),
+    ];
+    assert_eq!(
+      states(&[], &services, &containers),
+      (StackState::Unknown, StackState::Unknown)
+    );
+    // Mix of unknown and running stays Unhealthy.
+    let mixed = [
+      container(
+        "stack-web-1",
+        ContainerStateStatusEnum::Empty,
+        HealthStatusEnum::None,
+      ),
+      container(
+        "stack-db-1",
+        ContainerStateStatusEnum::Running,
+        HealthStatusEnum::None,
+      ),
+    ];
+    assert_eq!(
+      states(&[], &services, &mixed),
+      (StackState::Unhealthy, StackState::Unhealthy)
     );
   }
 

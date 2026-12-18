@@ -10,6 +10,7 @@ import ServerConfig from "./config";
 import { ICONS } from "@/lib/icons";
 import ServerDockerResources from "./docker";
 import ServerStats from "./stats";
+import { useIsIncusServer } from "./runtime";
 import ServerHostedResourcesSection from "./resources";
 
 type ServerTabsView = "Config" | "Stats" | "Docker" | "Resources" | "Terminals";
@@ -19,6 +20,7 @@ export default function ServerTabs({ id }: { id: string }) {
 
   const coreVersion = useRead("GetVersion", {}).data?.version;
   const serverInfo = useServer(id)?.info;
+  const incus = useIsIncusServer(id);
   const notReachable = serverInfo?.state !== Types.ServerState.Ok;
   const terminalDisabled =
     !specificTerminal || (serverInfo?.terminals_disabled ?? true);
@@ -68,6 +70,7 @@ export default function ServerTabs({ id }: { id: string }) {
     },
     {
       value: "Docker",
+      label: incus ? "Incus" : undefined,
       icon: ICONS.Docker,
       disabled: notReachable,
       render: (selector) => (

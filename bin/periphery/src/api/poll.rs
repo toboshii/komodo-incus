@@ -27,19 +27,12 @@ impl Resolve<crate::api::Args> for PollStatus {
       include_stats,
       include_docker,
     } = self;
-    let docker = async {
-      let client = docker_client().load();
-      match client.iter().next() {
-        Some(client) => Some(docker_lists(client).await),
-        None => None,
-      }
-    };
     let (system_stats, system_info, (docker, docker_error)) =
       poll_host(
         stats_client(),
         include_stats,
         include_docker,
-        docker,
+        runtime_lists(),
       )
       .await;
     Ok(PollStatusResponse {
@@ -49,6 +42,18 @@ impl Resolve<crate::api::Args> for PollStatus {
       docker,
       docker_error,
     })
+  }
+}
+
+/// The lists of Docker, or of Incus. None without a Docker client.
+pub async fn runtime_lists() -> Option<anyhow::Result<DockerLists>> {
+  if crate::incus::enabled() {
+    return Some(crate::incus::lists::incus_lists().await);
+  }
+  let client = docker_client().load();
+  match client.iter().next() {
+    Some(client) => Some(docker_lists(client).await),
+    None => None,
   }
 }
 
@@ -97,16 +102,32 @@ fn docker_answer(
 }
 
 async fn periphery_information() -> PeripheryInformation {
+  information(
+    periphery_keys().load().public.to_string(),
+    host_public_ip().await.cloned(),
+  )
+  .await
+}
+
+pub async fn information(
+  public_key: String,
+  public_ip: Option<String>,
+) -> PeripheryInformation {
   let config = periphery_config();
-  PeripheryInformation {
+  let mut info = PeripheryInformation {
     version: env!("CARGO_PKG_VERSION").to_string(),
-    public_key: periphery_keys().load().public.to_string(),
+    public_key,
     terminals_disabled: config.disable_terminals,
     container_terminals_disabled: config.disable_container_terminals,
     stats_polling_rate: config.stats_polling_rate,
     docker_connected: docker_client().load().is_some(),
-    public_ip: host_public_ip().await.cloned(),
+    public_ip,
+    ..Default::default()
+  };
+  if crate::incus::enabled() {
+    crate::incus::host::add_information(&mut info).await;
   }
+  info
 }
 
 /// The docker lists, failing when the containers can't be listed:

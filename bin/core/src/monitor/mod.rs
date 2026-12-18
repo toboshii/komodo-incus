@@ -326,6 +326,8 @@ fn refresh_server_cache_with(
       }
     };
 
+    let runtime = periphery_info.container_runtime;
+
     if let Some(docker) = &mut docker {
       docker.containers.iter_mut().for_each(|container| {
         container.server_id = Some(server.id.clone());
@@ -343,10 +345,9 @@ fn refresh_server_cache_with(
     // Reached, but its Docker didn't list the containers: shown on
     // the Server, which stays Ok (its stats and the rest still work).
     let docker_error = docker_error.map(|e| {
-      Serror::from(
-        &anyhow::Error::msg(e)
-          .context("Periphery failed to list the Docker containers"),
-      )
+      Serror::from(&anyhow::Error::msg(e).context(format!(
+        "Periphery failed to list the {runtime} containers"
+      )))
     });
 
     insert_server_status(

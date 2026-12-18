@@ -2,6 +2,8 @@ import { ReactNode } from "react";
 import { useServerDockerSearch } from ".";
 import { useDockerSelectionState, useRead } from "@/lib/hooks";
 import { dockerSelectKey } from "@/lib/docker-selection";
+import { allowImageDelete } from "@/lib/server-runtime";
+import { useIsIncusServer } from "../runtime";
 import DockerBatchExecutions from "@/components/docker/batch-executions";
 import { filterBySplit } from "mogh_ui";
 import { fmtSizeBytes, Section } from "mogh_ui";
@@ -18,14 +20,16 @@ export default function ServerImages({
   id: string;
   titleOther: ReactNode;
 }) {
+  const incus = useIsIncusServer(id);
+  const canDelete = allowImageDelete(incus);
   const [search, setSearch] = useServerDockerSearch();
   const images =
     useRead("ListImages", { server: id }, { refetchInterval: 10_000 }).data ??
     [];
-  // This Server's rows only (lib/docker-selection.ts).
+  // This Server's rows only (lib/docker-selection.ts), when delete is supported.
   const selectionState = useDockerSelectionState(
     "Image",
-    images.map(({ name }) => dockerSelectKey(id, name)),
+    canDelete ? images.map(({ name }) => dockerSelectKey(id, name)) : undefined,
   );
 
   const allInUse = images.every((image) => image.in_use);
@@ -35,7 +39,7 @@ export default function ServerImages({
   return (
     <Section titleOther={titleOther}>
       <Group>
-        <DockerBatchExecutions type="Image" />
+        {canDelete && <DockerBatchExecutions type="Image" />}
         {!allInUse && <Prune serverId={id} type="Images" />}
         <SearchInput value={search} onSearch={setSearch} />
       </Group>
@@ -44,10 +48,14 @@ export default function ServerImages({
         mih="60vh"
         tableKey="server-images"
         data={filtered}
-        selectOptions={{
-          selectKey: ({ name }) => dockerSelectKey(id, name),
-          state: selectionState,
-        }}
+        selectOptions={
+          canDelete
+            ? {
+                selectKey: ({ name }) => dockerSelectKey(id, name),
+                state: selectionState,
+              }
+            : undefined
+        }
         columns={[
           {
             accessorKey: "name",

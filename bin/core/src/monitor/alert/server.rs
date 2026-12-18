@@ -93,6 +93,11 @@ fn docker_alert_step(
           name: server.name.clone(),
           region: optional_string(&server.config.region),
           err: status.err.clone(),
+          runtime: status
+            .periphery_info
+            .as_ref()
+            .map(|info| info.container_runtime)
+            .unwrap_or_default(),
         },
       })
     }
@@ -819,6 +824,7 @@ mod tests {
       level: SeverityLevel::Critical,
       target: ResourceTarget::Server(String::from("server-1")),
       data: AlertData::ServerDockerUnavailable {
+        runtime: Default::default(),
         id: String::from("server-1"),
         name: String::from("web-1"),
         region: None,
@@ -827,6 +833,42 @@ mod tests {
         )),
       },
       ..Default::default()
+    }
+  }
+
+  /// The alert is about the runtime of the Server.
+  #[test]
+  fn the_alert_names_the_runtime() {
+    use komodo_client::entities::server::{
+      ContainerRuntime, PeripheryInformation,
+    };
+    let server = server(true);
+    for (told, expected) in [
+      (Some(ContainerRuntime::Incus), ContainerRuntime::Incus),
+      (Some(ContainerRuntime::Docker), ContainerRuntime::Docker),
+      // An older Periphery only knows Docker.
+      (None, ContainerRuntime::Docker),
+    ] {
+      let buffer = AlertBuffer::new();
+      let mut status = docker_down();
+      status.periphery_info =
+        told.map(|container_runtime| PeripheryInformation {
+          container_runtime,
+          ..Default::default()
+        });
+      let step = || {
+        docker_alert_step(TS, &server, &status, None, false, &buffer)
+      };
+      step();
+      let DockerAlertStep::Open(alert) = step() else {
+        panic!("expected the alert to open");
+      };
+      let AlertData::ServerDockerUnavailable { runtime, .. } =
+        alert.data
+      else {
+        panic!("expected ServerDockerUnavailable");
+      };
+      assert_eq!(runtime, expected);
     }
   }
 

@@ -1,0 +1,150 @@
+[
+  {
+    "name": "ic-dns",
+    "project": "incus-compose",
+    "status": "Running",
+    "status_code": 103,
+    "created_at": "2026-12-17T07:38:36.65154567Z",
+    "type": "container",
+    "config": {
+      "image.oci.digest": "sha256:35c7551c062c531f09ea58e11a3a2b6d7dd1f032ef2c0f44bd4644b2567b7dab",
+      "user.dns.scope": "global",
+      "user.healthcheck.enabled": "true",
+      "user.healthcheck.interval": "5s",
+      "user.healthcheck.restart": "unless-stopped",
+      "user.healthcheck.retries": "3",
+      "user.healthcheck.start_period": "5s",
+      "user.healthcheck.stopped": "false",
+      "user.healthcheck.test": "[\"CMD-SHELL\",\"wget --quiet --spider http://127.0.0.1:9153/ready || exit 1\"]",
+      "user.healthcheck.timeout": "3s",
+      "user.image_alias": "ghcr.io/lxc/incus-compose/ic-dns:1.4.2",
+      "user.incus-compose.managed": "true",
+      "volatile.base_image": "63c9a87367b89bef3029bbb2c037c6933d1318f519f21231a42d747adab1606d",
+      "volatile.uuid": "480038ed-fc66-4f34-a142-530f72ea6edb"
+    },
+    "expanded_devices": {
+      "data": {
+        "path": "/var/lib/dns-incus",
+        "pool": "default",
+        "source": "vol-ic-dns",
+        "type": "disk"
+      },
+      "eth0": {
+        "ipv4.address": "10.155.240.53/24",
+        "ipv4.gateway": "10.155.240.1",
+        "name": "eth0",
+        "network": "icompose0",
+        "type": "nic"
+      },
+      "root": {
+        "path": "/",
+        "pool": "default",
+        "type": "disk"
+      }
+    }
+  },
+  {
+    "name": "ic-healthd",
+    "project": "incus-compose",
+    "status": "Running",
+    "status_code": 103,
+    "created_at": "2026-12-17T07:38:11.540474754Z",
+    "type": "container",
+    "config": {
+      "image.oci.digest": "sha256:94d2f847062918dd3720364c3d956bd45345b4587300372d662402be70d938d1",
+      "user.healthcheck.daemon": "true",
+      "user.healthcheck.restart": "unless-stopped",
+      "user.healthcheck.status": "healthy",
+      "user.healthcheck.stopped": "false",
+      "user.image_alias": "ghcr.io/lxc/incus-compose/ic-healthd:1.4.2",
+      "user.incus-compose.managed": "true",
+      "volatile.base_image": "29bf8533e7b129206057b6b3e86dcd636a0fa3009dd79eb421b44dddec503789",
+      "volatile.uuid": "9dab2369-d1cb-4fa3-a428-3f428267ac99"
+    },
+    "expanded_devices": {
+      "data": {
+        "path": "/var/lib/ic-healthd",
+        "pool": "default",
+        "source": "vol-ic-healthd",
+        "type": "disk"
+      },
+      "eth0": {
+        "name": "eth0",
+        "network": "icompose0",
+        "type": "nic"
+      },
+      "root": {
+        "path": "/",
+        "pool": "default",
+        "type": "disk"
+      }
+    }
+  },
+  {
+    "name": "tick-1",
+    "project": "ktest",
+    "status": "Running",
+    "status_code": 103,
+    "created_at": "2026-12-17T07:38:39.684032305Z",
+    "type": "container",
+    "config": {
+      "image.oci.digest": "sha256:aa0fa572d0630601cc88d8f42cd617c4703cef2448bef4a1dbfdcd7c64c39e8a",
+      "user.healthcheck.stopped": "false",
+      "user.image_alias": "docker.io/library/busybox:1.37",
+      "user.incus-compose.managed": "true",
+      "user.label.incus-compose.config-hash": "v1:fa28d9660992c3e83f04af1b1f0ffa7e8cab2fdd0fa4d4cf65125a9fa559351a",
+      "user.label.incus-compose.project": "ktest",
+      "user.label.incus-compose.service": "tick",
+      "volatile.base_image": "6b7fa95503054aa71050ceb6160dfbeab70800fa32d997bfc32153a0ca367e0c",
+      "volatile.uuid": "2a47216c-2757-4282-ab0c-8d5485b15624"
+    },
+    "expanded_devices": {
+      "eth0": {
+        "name": "eth0",
+        "network": "ktest-default",
+        "type": "nic"
+      },
+      "root": {
+        "path": "/",
+        "pool": "default",
+        "type": "disk"
+      }
+    }
+  },
+  {
+    "name": "web-1",
+    "project": "ktest",
+    "status": "Running",
+    "status_code": 103,
+    "created_at": "2026-12-17T07:38:39.683927431Z",
+    "type": "container",
+    "config": {
+      "image.oci.digest": "sha256:fce2b71d84902b403d4049ba71a7d04131a6f22e9d3229bca6bbd9e9bb367b3e",
+      "user.healthcheck.enabled": "true",
+      "user.healthcheck.interval": "5s",
+      "user.healthcheck.restart": "unless-stopped",
+      "user.healthcheck.status": "healthy",
+      "user.healthcheck.stopped": "false",
+      "user.healthcheck.test": "[\"CMD\",\"wget\",\"-q\",\"--spider\",\"http://localhost\"]",
+      "user.image_alias": "docker.io/library/nginx:alpine",
+      "user.incus-compose.managed": "true",
+      "user.label.incus-compose.config-hash": "v1:2fb4c54c7e9b02d0d70ac75ecec5c8f23cb856973af5f4decc8111a48bc7b28d",
+      "user.label.incus-compose.project": "ktest",
+      "user.label.incus-compose.service": "web",
+      "volatile.base_image": "f6af1cef7a85110b25fcf3b2d979d4401761032ba2f3bb221ae4a23a45b6af0f",
+      "volatile.uuid": "30f8c9c4-56ca-4f05-8953-2266e7c23c0f"
+    },
+    "expanded_devices": {
+      "eth0": {
+        "name": "eth0",
+        "network": "ktest-default",
+        "type": "nic"
+      },
+      "root": {
+        "path": "/",
+        "pool": "default",
+        "type": "disk"
+      }
+    }
+  }
+]

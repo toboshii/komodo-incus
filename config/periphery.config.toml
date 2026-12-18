@@ -122,6 +122,35 @@ container_stats_polling_rate = "30-sec"
 ## Default: false
 legacy_compose_cli = false
 
+## The container runtime this Periphery manages: "docker", or "incus" (through incus-compose).
+## One Periphery manages one runtime, and shows up in Komodo as one Server.
+## Env: PERIPHERY_CONTAINER_RUNTIME
+## Default: "docker"
+container_runtime = "docker"
+
+## The unix socket of the Incus daemon. Only used with container_runtime = "incus".
+## Env: PERIPHERY_INCUS_SOCKET
+## Default: "/var/lib/incus/unix.socket"
+incus_socket = "/var/lib/incus/unix.socket"
+
+## The incus-compose binary, a name on the PATH or a path. Only used with container_runtime = "incus".
+## Env: PERIPHERY_INCUS_COMPOSE_PATH
+## Default: "incus-compose"
+incus_compose_path = "incus-compose"
+
+## Optional. The https address the incus-compose sidecars (health checks and dns) reach the Incus api at.
+## Needed when the core.https_address of Incus names no host, eg. ":8443".
+## Example: incus_sidecar_url = "https://10.0.0.1:8443"
+## Env: PERIPHERY_INCUS_SIDECAR_URL
+## Default: empty, incus-compose finds the address.
+incus_sidecar_url = ""
+
+## Optional. The version of the published incus-compose helper images to use, eg. "1.4.2".
+## Needed for a build of incus-compose between releases, which has no helper images of its own.
+## Env: PERIPHERY_INCUS_HELPER_VERSION
+## Default: empty, incus-compose uses the images of its version.
+incus_helper_version = ""
+
 ## Optional. Only include mounts at specific paths in the disk report.
 ## Example: include_disk_mounts = ["/mnt/include/1", "/mnt/include/2"]
 ## Env: PERIPHERY_INCLUDE_DISK_MOUNTS

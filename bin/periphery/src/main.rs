@@ -19,6 +19,7 @@ mod deploy;
 mod docker;
 mod health;
 mod helpers;
+mod incus;
 mod keys;
 mod stack;
 mod state;
@@ -69,7 +70,9 @@ async fn app() -> anyhow::Result<()> {
       .expect("Failed to install default crypto provider");
 
     stats::spawn_polling_thread();
-    docker::stats::spawn_polling_thread();
+    if !incus::enabled() {
+      docker::stats::spawn_polling_thread();
+    }
 
     let handles = FuturesUnordered::new();
 

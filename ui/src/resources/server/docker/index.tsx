@@ -16,9 +16,13 @@ import ServerNetworks from "./networks";
 import { ICONS } from "@/lib/icons";
 import ServerVolumes from "./volumes";
 import ServerImages from "./images";
+import {
+  activeServerDockerView,
+  ServerDockerView,
+  serverDockerViews,
+} from "@/lib/server-runtime";
+import { useIsIncusServer } from "../runtime";
 import { useRead } from "@/lib/hooks";
-
-type ServerDockerView = "Containers" | "Networks" | "Volumes" | "Images";
 
 const searchAtom = atom("");
 export function useServerDockerSearch() {
@@ -34,33 +38,35 @@ export default function ServerDockerResources({
 }) {
   const coreVersion = useRead("GetVersion", {}).data?.version;
   const info = useServer(id)?.info;
+  const incus = useIsIncusServer(id);
   const state = info?.state ?? Types.ServerState.NotOk;
-  const [view, setView] = useLocalStorage<ServerDockerView>({
+  const [storedView, setView] = useLocalStorage<ServerDockerView>({
     key: "server-info-view-v1",
     defaultValue: "Containers",
   });
-  
-  const tabsNoContent = useMemo<TabNoContent[]>(
-    () => [
-      {
+  const view = activeServerDockerView(storedView, incus);
+
+  const tabsNoContent = useMemo<TabNoContent[]>(() => {
+    const allTabs: Record<ServerDockerView, TabNoContent> = {
+      Containers: {
         value: "Containers",
         icon: ICONS.Container,
       },
-      {
+      Networks: {
         value: "Networks",
         icon: ICONS.Network,
       },
-      {
+      Volumes: {
         value: "Volumes",
         icon: ICONS.Volume,
       },
-      {
+      Images: {
         value: "Images",
         icon: ICONS.Image,
       },
-    ],
-    [],
-  );
+    };
+    return serverDockerViews(incus).map((v) => allTabs[v]);
+  }, [incus]);
 
   if ([Types.ServerState.NotOk, Types.ServerState.Disabled].includes(state)) {
     return (
@@ -68,7 +74,9 @@ export default function ServerDockerResources({
         <Center h="20vh">
           <Stack align="center" justify="center" gap="0">
             <Text fz="h2">Server unreachable</Text>
-            <Text c="dimmed">Docker resources are not available</Text>
+            <Text c="dimmed">
+              Container resources are not available
+            </Text>
           </Stack>
         </Center>
       </Section>

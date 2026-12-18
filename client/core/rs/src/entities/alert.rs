@@ -8,7 +8,8 @@ use crate::entities::{I64, MongoId};
 
 use super::{
   _Serror, ResourceTarget, ResourceTargetVariant, Version,
-  deployment::DeploymentState, stack::StackState,
+  deployment::DeploymentState, server::ContainerRuntime,
+  stack::StackState,
 };
 
 /// Representation of an alert in the system.
@@ -129,6 +130,9 @@ pub enum AlertData {
     region: Option<String>,
     /// The error data
     err: Option<_Serror>,
+    /// The container runtime of the server
+    #[serde(default)]
+    runtime: ContainerRuntime,
   },
 
   /// A server has high CPU usage.

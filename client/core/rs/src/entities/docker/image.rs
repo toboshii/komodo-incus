@@ -29,8 +29,10 @@ pub struct ImageListItem {
   /// The unchanged `RepoDigests`.
   #[serde(default)]
   pub digests: Vec<String>,
-  /// Date and time at which the image was created as a Unix timestamp (number of seconds sinds EPOCH).
-  pub created: I64,
+  /// Date and time at which the image was created as a Unix timestamp (number of seconds since EPOCH).
+  /// None when the runtime does not report a valid creation time.
+  #[serde(default)]
+  pub created: Option<I64>,
   /// Total size of the image including all layers it is composed of.
   pub size: I64,
   /// Whether the image is in use by any container

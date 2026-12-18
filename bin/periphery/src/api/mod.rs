@@ -17,6 +17,7 @@ use uuid::Uuid;
 
 use crate::{config::periphery_config, state::stats_client};
 
+pub mod poll;
 pub mod terminal;
 
 mod build;
@@ -25,7 +26,6 @@ mod container;
 mod docker;
 mod git;
 mod keys;
-mod poll;
 mod swarm;
 
 #[derive(Debug)]
