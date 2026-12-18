@@ -1024,14 +1024,17 @@ mod tests {
   use crate::incus::{
     fake::FakeIncus,
     logs::store::{BAD_STATE_FILE, STATE_FILE},
-    record::{ComposeFiles, Ownership, tests::record},
+    record::{ComposeFiles, tests::record},
   };
 
   /// Creates an owned project in FakeIncus with a matching deploy record.
-  fn make_owned_project(fake: &FakeIncus, project: &str) {
+  /// Deploys `project` as Komodo does: writes its record and creates
+  /// the marked Incus project in `fake`.
+  async fn make_owned_project(fake: &FakeIncus, project: &str) {
+    let client = IncusClient::new().unwrap();
     let rec = record::begin_deploy(
+      &client,
       project,
-      Ownership::Missing,
       ComposeFiles {
         directory: String::from("/app"),
         files: vec![String::from("/app/compose.yaml")],
@@ -1039,8 +1042,9 @@ mod tests {
       },
       Some(String::from("1.5.0")),
     )
+    .await
     .unwrap();
-    fake.project(&rec.incus_project, Some(&rec.id));
+    assert!(fake.path("projects").join(&rec.incus_project).exists());
   }
 
   fn read_stored(
@@ -1065,7 +1069,7 @@ mod tests {
   async fn collector_running_then_stopped_without_duplicates_or_loss()
   {
     let fake = FakeIncus::start("logs-run-stop");
-    make_owned_project(&fake, "app");
+    make_owned_project(&fake, "app").await;
     fake.instance(
       "app",
       "web-1",
@@ -1097,7 +1101,7 @@ mod tests {
   #[tokio::test]
   async fn collector_captures_container_stopped_before_first_poll() {
     let fake = FakeIncus::start("logs-quick-exit");
-    make_owned_project(&fake, "app");
+    make_owned_project(&fake, "app").await;
     fake.instance(
       "app",
       "job-1",
@@ -1118,7 +1122,7 @@ mod tests {
   #[tokio::test]
   async fn collector_recreate_with_same_name_flushes_and_continues() {
     let fake = FakeIncus::start("logs-recreate");
-    make_owned_project(&fake, "app");
+    make_owned_project(&fake, "app").await;
     fake.instance(
       "app",
       "web-1",
@@ -1154,7 +1158,7 @@ mod tests {
   #[tokio::test]
   async fn collector_overflow_avoids_duplicates_on_stop() {
     let fake = FakeIncus::start("logs-overflow");
-    make_owned_project(&fake, "app");
+    make_owned_project(&fake, "app").await;
     fake.instance(
       "app",
       "web-1",
@@ -1193,7 +1197,7 @@ mod tests {
   #[tokio::test]
   async fn collector_buffers_write_failure_and_recovers() {
     let fake = FakeIncus::start("logs-write-fail");
-    make_owned_project(&fake, "app");
+    make_owned_project(&fake, "app").await;
     fake.instance(
       "app",
       "web-1",
@@ -1234,7 +1238,7 @@ mod tests {
   #[tokio::test]
   async fn collector_drops_oldest_when_pending_cap_exceeded() {
     let fake = FakeIncus::start("logs-pending-cap");
-    make_owned_project(&fake, "app");
+    make_owned_project(&fake, "app").await;
     fake.instance(
       "app",
       "web-1",
@@ -1297,7 +1301,7 @@ mod tests {
   async fn collector_warnings_are_once_only_and_invalid_names_skipped()
    {
     let fake = FakeIncus::start("logs-warnings");
-    make_owned_project(&fake, "app");
+    make_owned_project(&fake, "app").await;
     fake.instance(
       "app",
       "web-1",
@@ -1380,7 +1384,7 @@ mod tests {
   async fn collector_busy_threshold_cursor_resets_metadata_and_cleanup()
    {
     let fake = FakeIncus::start("logs-busy-cursor-cleanup");
-    make_owned_project(&fake, "app");
+    make_owned_project(&fake, "app").await;
     fake.instance(
       "app",
       "web-1",
@@ -1484,7 +1488,7 @@ mod tests {
   #[tokio::test]
   async fn collector_restart_preserves_partial_line() {
     let fake = FakeIncus::start("logs-partial-restart");
-    make_owned_project(&fake, "app");
+    make_owned_project(&fake, "app").await;
     fake.instance(
       "app",
       "web-1",
@@ -1525,7 +1529,7 @@ mod tests {
   #[tokio::test]
   async fn collector_vanished_instance_flushes_partial_line() {
     let fake = FakeIncus::start("logs-vanish");
-    make_owned_project(&fake, "app");
+    make_owned_project(&fake, "app").await;
     fake.instance(
       "app",
       "web-1",
@@ -1551,7 +1555,7 @@ mod tests {
   async fn collector_handles_404_500_persistent_refused_and_timeout()
   {
     let fake = FakeIncus::start("logs-errors");
-    make_owned_project(&fake, "app");
+    make_owned_project(&fake, "app").await;
     for name in ["gone-1", "err-1", "refused-1", "slow-1", "fast-1"] {
       fake.instance(
         "app",
@@ -1604,7 +1608,7 @@ mod tests {
   #[tokio::test]
   async fn collector_never_reads_foreign_project_console() {
     let fake = FakeIncus::start("logs-foreign");
-    make_owned_project(&fake, "own");
+    make_owned_project(&fake, "own").await;
     fake.instance(
       "own",
       "web-1",
@@ -1636,7 +1640,7 @@ mod tests {
   #[tokio::test]
   async fn collector_quarantines_invalid_state_json_and_continues() {
     let fake = FakeIncus::start("logs-bad-state-collector");
-    make_owned_project(&fake, "app");
+    make_owned_project(&fake, "app").await;
     fake.instance(
       "app",
       "web-1",
@@ -1691,13 +1695,12 @@ mod tests {
 
   #[test]
   fn ownership_filtering_excludes_foreign_and_helpers() {
-    let own_rec = record("ktest", true);
+    let own_rec = record("ktest");
     let projects = vec![
       IncusProject {
         name: "ktest".into(),
         config: [("user.komodo.record".into(), own_rec.id.clone())]
           .into(),
-        ..Default::default()
       },
       IncusProject {
         name: "foreign".into(),

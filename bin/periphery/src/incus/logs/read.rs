@@ -702,15 +702,18 @@ mod tests {
         Collector,
         store::{STATE_FILE, append_lines},
       },
-      record::{ComposeFiles, Ownership},
+      record::ComposeFiles,
     },
     test_dir::test_dir,
   };
 
-  fn make_owned(fake: &FakeIncus, project: &str) {
+  /// Deploys `project` as Komodo does: writes its record and creates
+  /// the marked Incus project in `fake`.
+  async fn make_owned(fake: &FakeIncus, project: &str) {
+    let client = IncusClient::new().unwrap();
     let rec = record::begin_deploy(
+      &client,
       project,
-      Ownership::Missing,
       ComposeFiles {
         directory: String::from("/app"),
         files: vec![String::from("/app/compose.yaml")],
@@ -718,15 +721,16 @@ mod tests {
       },
       Some(String::from("1.5.0")),
     )
+    .await
     .unwrap();
-    fake.project(&rec.incus_project, Some(&rec.id));
+    assert!(fake.path("projects").join(&rec.incus_project).exists());
   }
 
   #[tokio::test]
   async fn resolvers_cover_own_missing_foreign_one_service_tail_zero_and_bad_regex()
    {
     let fake = FakeIncus::start("logs-resolvers");
-    make_owned(&fake, "app");
+    make_owned(&fake, "app").await;
     fake.project("foreign", None);
     fake.instance(
       "app",
@@ -950,7 +954,7 @@ mod tests {
   async fn resolvers_serve_destroyed_stack_from_state_and_fail_on_corrupt_state()
    {
     let fake = FakeIncus::start("logs-destroyed-state");
-    make_owned(&fake, "app");
+    make_owned(&fake, "app").await;
     fake.instance(
       "app",
       "web-1",
@@ -1017,8 +1021,8 @@ mod tests {
   async fn container_resolver_refuses_duplicate_name_and_accepts_id()
   {
     let fake = FakeIncus::start("logs-dup-name");
-    make_owned(&fake, "p1");
-    make_owned(&fake, "p2");
+    make_owned(&fake, "p1").await;
+    make_owned(&fake, "p2").await;
     // Both projects use custom container_name "shared".
     fake.instance(
       "p1",
