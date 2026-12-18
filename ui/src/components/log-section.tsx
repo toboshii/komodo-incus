@@ -1,6 +1,7 @@
 import { useRead } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
 import LogViewer from "@/components/log-viewer";
+import { logFailureText } from "@/lib/log-failure";
 import { Section, SectionProps } from "mogh_ui";
 import {
   ActionIcon,
@@ -69,6 +70,7 @@ export function LogSectionInner({
 
   const {
     data: standardLog,
+    error: standardError,
     refetch: standardRefetch,
     isFetching: standardLoading,
   } = useRead(
@@ -83,6 +85,7 @@ export function LogSectionInner({
 
   const {
     data: searchLog,
+    error: searchError,
     refetch: searchRefetch,
     isFetching: searchLoading,
   } = useRead(
@@ -97,9 +100,9 @@ export function LogSectionInner({
     { enabled: !!terms.length, refetchInterval: poll ? 10_000 : undefined },
   );
 
-  const [log, refetch, loading] = terms.length
-    ? [searchLog, searchRefetch, searchLoading]
-    : [standardLog, standardRefetch, standardLoading];
+  const [log, error, refetch, loading] = terms.length
+    ? [searchLog, searchError, searchRefetch, searchLoading]
+    : [standardLog, standardError, standardRefetch, standardLoading];
 
   const addTerm = () => {
     if (!search.length) return;
@@ -210,7 +213,15 @@ export function LogSectionInner({
       }
       {...props}
     >
-      <LogViewer log={log?.[stream]} />
+      {error ? (
+        // A refused or failed read is not an empty log: say why, rather
+        // than "No log." (or a log from before the failure).
+        <Text c="red" style={{ overflowWrap: "anywhere" }}>
+          {logFailureText(error)}
+        </Text>
+      ) : (
+        <LogViewer log={log?.[stream]} />
+      )}
     </Section>
   );
 }
