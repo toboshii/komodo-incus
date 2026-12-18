@@ -1,6 +1,9 @@
 //! Deploys and changes Stacks with the `incus-compose` CLI.
 
-use std::path::{Path, PathBuf};
+use std::{
+  collections::HashMap,
+  path::{Path, PathBuf},
+};
 
 use anyhow::{Context, anyhow};
 use command::{
@@ -9,13 +12,14 @@ use command::{
 };
 use formatting::format_serror;
 use komodo_client::entities::{
-  all_logs_success,
+  all_logs_success, random_string,
   stack::Stack,
   update::{Log, file_contents_stage},
 };
 use periphery_client::api::{DeployStackResponse, compose::*};
 use shell_escape::unix::escape;
 use tokio_util::sync::CancellationToken;
+use tracing::warn;
 
 use crate::{
   api::Args,
@@ -404,6 +408,353 @@ pub async fn pull(
   }
 
   Ok(res)
+}
+
+pub async fn run(
+  ComposeRun {
+    mut stack,
+    repo,
+    git_token,
+    registry_token: _,
+    mut replacers,
+    service,
+    command,
+    no_tty,
+    no_deps,
+    detach,
+    service_ports,
+    env,
+    workdir,
+    user,
+    entrypoint,
+    pull,
+  }: ComposeRun,
+  args: &Args,
+) -> anyhow::Result<Log> {
+  // Validate flags, service, stack settings and env before writing
+  // files or touching Incus.
+  let run_args = match build_run_args(&RunFlags {
+    service: &service,
+    command: command.as_deref(),
+    no_tty: no_tty.unwrap_or_default(),
+    no_deps: no_deps.unwrap_or_default(),
+    detach: detach.unwrap_or_default(),
+    service_ports: service_ports.unwrap_or_default(),
+    workdir: workdir.as_deref(),
+    user: user.as_deref(),
+    entrypoint: entrypoint.as_deref(),
+  }) {
+    Ok(args) => args,
+    Err(e) => return Ok(error_log("Compose Run", e)),
+  };
+
+  if let Err(e) = check_stack(&stack) {
+    return Ok(error_log("Check Stack", e));
+  }
+
+  let env_override_yaml = match env.filter(|env| !env.is_empty()) {
+    Some(env) => match run_env_override_yaml(&service, &env) {
+      Ok(yaml) => Some(yaml),
+      Err(e) => return Ok(error_log("Write Run Env", e)),
+    },
+    None => None,
+  };
+
+  let mut res = ComposeRunResponse::default();
+  let stack_run = prepare_stack(
+    &mut stack,
+    repo.as_ref(),
+    git_token,
+    &mut replacers,
+    &mut res,
+    args,
+  )
+  .await?;
+
+  // Eg. the repo pull failed. Never run against a stale checkout.
+  let Some(StackRun {
+    run_directory,
+    env_file_path,
+    ..
+  }) = stack_run.filter(|_| all_logs_success(&res.logs))
+  else {
+    let failed = res
+      .logs
+      .iter()
+      .filter(|log| !log.success)
+      .map(|log| format!("[{}]\n{}", log.stage, log.stderr))
+      .collect::<Vec<_>>()
+      .join("\n\n");
+    return Ok(Log::error(
+      "Write Stack",
+      format!(
+        "Failed to write Stack before compose run. The command was not run.\n\n{failed}"
+      ),
+    ));
+  };
+
+  let project = stack.project_name(true);
+  let setup = async {
+    let client = IncusClient::new()?;
+    let files = compose_files(
+      &stack,
+      &run_directory,
+      env_file_path.as_deref(),
+    )?;
+    let version = incus_compose_version().await?;
+    let _ownership = record::ownership(&client, &project).await?;
+    check_compose_files(&files)?;
+    // `run` (and `pull`) create a missing Incus project.
+    let _record =
+      record::begin_deploy(&client, &project, files.clone(), version)
+        .await?;
+    anyhow::Ok(files)
+  };
+  let files = match setup.await {
+    Ok(files) => files,
+    Err(e) => return Ok(error_log("Check Incus Project", e)),
+  };
+
+  if pull.unwrap_or_default() {
+    let pull_run = Run {
+      project: &project,
+      files: &files,
+      replacers: &replacers,
+      cancel: None,
+    };
+    let pull_log = pull_run
+      .step(
+        "Compose Pull",
+        &pull_args(std::slice::from_ref(&service)),
+      )
+      .await;
+    if !pull_log.success {
+      return Ok(pull_log);
+    }
+  }
+
+  let mut run_files = files;
+  // Written to a 0600 file inside a 0700 temp dir and passed as an
+  // extra `-f` so no secret ever appears in argv (`ps`) or logs.
+  // Its Drop impl guarantees removal on success, failure, and cancel.
+  let override_file = match env_override_yaml {
+    Some(yaml) => match RunEnvOverrideFile::write(yaml).await {
+      Ok(file) => {
+        run_files.files.push(file.path_string());
+        Some(file)
+      }
+      Err(e) => return Ok(error_log("Write Run Env", e)),
+    },
+    None => None,
+  };
+
+  let runner = Run {
+    project: &project,
+    files: &run_files,
+    replacers: &replacers,
+    cancel: None,
+  };
+  let log = runner.step("Compose Run", &run_args).await;
+
+  if let Some(override_file) = override_file {
+    override_file.remove().await;
+  }
+
+  Ok(log)
+}
+
+struct RunFlags<'a> {
+  service: &'a str,
+  command: Option<&'a [String]>,
+  no_tty: bool,
+  no_deps: bool,
+  detach: bool,
+  service_ports: bool,
+  workdir: Option<&'a str>,
+  user: Option<&'a str>,
+  entrypoint: Option<&'a str>,
+}
+
+/// Builds the `incus-compose run` arguments. Refuses `--rm` with
+/// `-d` / `--detach` (incus-compose cannot reclaim a detached
+/// one-off) and an empty service name.
+fn build_run_args(
+  flags: &RunFlags<'_>,
+) -> anyhow::Result<Vec<String>> {
+  if flags.detach {
+    return Err(anyhow!(
+      "Detached one-off runs (-d / --detach) cannot be used with --rm on an Incus Server. Drop detach and retry."
+    ));
+  }
+  if flags.service.is_empty() {
+    return Err(anyhow!(
+      "Service name is required for a one-off run."
+    ));
+  }
+  let mut args = vec![String::from("run"), String::from("--rm")];
+  if flags.no_tty {
+    args.push(String::from("--no-tty"));
+  }
+  if flags.no_deps {
+    args.push(String::from("--no-deps"));
+  }
+  if flags.service_ports {
+    args.push(String::from("--service-ports"));
+  }
+  if let Some(dir) = flags.workdir {
+    args.push(String::from("--workdir"));
+    args.push(dir.to_string());
+  }
+  if let Some(user) = flags.user {
+    args.push(String::from("--user"));
+    args.push(user.to_string());
+  }
+  if let Some(entrypoint) = flags.entrypoint {
+    args.push(String::from("--entrypoint"));
+    args.push(entrypoint.to_string());
+  }
+  args.push(String::from("--"));
+  args.push(flags.service.to_string());
+  if let Some(command) = flags.command {
+    args.extend(command.iter().cloned());
+  }
+  Ok(args)
+}
+
+/// A temporary compose override file carrying a one-off run's
+/// `environment` values in a 0700 directory with mode 0600.
+///
+/// Removed asynchronously on normal completion via [`Self::remove`],
+/// and synchronously in [`Drop`] on early return, error, or cancel.
+struct RunEnvOverrideFile {
+  dir: Option<PathBuf>,
+}
+
+impl RunEnvOverrideFile {
+  const FILE_NAME: &str = "run-env.yaml";
+
+  async fn write(contents: String) -> anyhow::Result<Self> {
+    Self::write_in(&std::env::temp_dir(), contents).await
+  }
+
+  async fn write_in(
+    base_dir: &Path,
+    contents: String,
+  ) -> anyhow::Result<Self> {
+    let dir = base_dir
+      .join(format!("komodo-incus-run-env-{}", random_string(16)));
+    let path = dir.join(Self::FILE_NAME);
+    if path.to_string_lossy().contains(',') {
+      return Err(anyhow!(
+        "The temporary run env path {:?} has a comma, which incus-compose takes for two paths",
+        path
+      ));
+    }
+    tokio::fs::create_dir_all(&dir).await.with_context(|| {
+      format!("Failed to create run env directory {dir:?}")
+    })?;
+    let file = RunEnvOverrideFile { dir: Some(dir) };
+    #[cfg(unix)]
+    {
+      use std::os::unix::fs::PermissionsExt;
+      tokio::fs::set_permissions(
+        file.dir.as_ref().expect("dir just set"),
+        std::fs::Permissions::from_mode(0o700),
+      )
+      .await
+      .context("Failed to set run env directory permissions")?;
+    }
+    mogh_secret_file::write_async(&path, contents)
+      .await
+      .context("Failed to write run env override file")?;
+    Ok(file)
+  }
+
+  fn path(&self) -> PathBuf {
+    self
+      .dir
+      .as_ref()
+      .expect("RunEnvOverrideFile already removed")
+      .join(Self::FILE_NAME)
+  }
+
+  fn path_string(&self) -> String {
+    self.path().to_string_lossy().into_owned()
+  }
+
+  async fn remove(mut self) {
+    if let Some(dir) = self.dir.take()
+      && let Err(e) = tokio::fs::remove_dir_all(&dir).await
+    {
+      warn!("Failed to clean up run env directory {dir:?} | {e:?}");
+    }
+  }
+}
+
+impl Drop for RunEnvOverrideFile {
+  fn drop(&mut self) {
+    if let Some(dir) = self.dir.take()
+      && let Err(e) = std::fs::remove_dir_all(&dir)
+    {
+      warn!("Failed to clean up run env directory {dir:?} | {e:?}");
+    }
+  }
+}
+
+/// Builds the temporary compose override YAML for a one-off run's
+/// `env`. Keys are validated and sorted; every `$` in values (and
+/// service name) is escaped as `$$` so compose-go passes each value
+/// literally without interpolating from `.env` or the host env.
+fn run_env_override_yaml(
+  service: &str,
+  env: &HashMap<String, String>,
+) -> anyhow::Result<String> {
+  if service.is_empty() {
+    return Err(anyhow!(
+      "Service name is required for a one-off run."
+    ));
+  }
+  let mut entries = env.iter().collect::<Vec<_>>();
+  entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+
+  let mut env_map = serde_yaml_ng::Mapping::new();
+  for (key, value) in entries {
+    if key.is_empty()
+      || !key.chars().all(|c| {
+        c.is_alphanumeric()
+          || matches!(c, '_' | '.' | '-' | '[' | ']')
+      })
+    {
+      return Err(anyhow!(
+        "Invalid run env variable name {key:?}. Only letters, numbers and _ . - [ ] are allowed."
+      ));
+    }
+    env_map.insert(
+      serde_yaml_ng::Value::String(key.clone()),
+      serde_yaml_ng::Value::String(value.replace('$', "$$")),
+    );
+  }
+
+  let mut service_map = serde_yaml_ng::Mapping::new();
+  service_map.insert(
+    serde_yaml_ng::Value::String(String::from("environment")),
+    serde_yaml_ng::Value::Mapping(env_map),
+  );
+
+  let mut services_map = serde_yaml_ng::Mapping::new();
+  services_map.insert(
+    serde_yaml_ng::Value::String(service.replace('$', "$$")),
+    serde_yaml_ng::Value::Mapping(service_map),
+  );
+
+  let mut root = serde_yaml_ng::Mapping::new();
+  root.insert(
+    serde_yaml_ng::Value::String(String::from("services")),
+    serde_yaml_ng::Value::Mapping(services_map),
+  );
+
+  serde_yaml_ng::to_string(&serde_yaml_ng::Value::Mapping(root))
+    .context("Failed to serialize run env override YAML")
 }
 
 /// Checks the Stack's compose files, automatic `*.incus.*` override
@@ -1781,5 +2132,272 @@ mod tests {
       "{msg}"
     );
     assert!(!msg.contains("secret_deep"), "{msg}");
+  }
+
+  #[test]
+  fn build_run_args_builds_flags_and_refuses_detach_or_empty_service()
+  {
+    let minimal = build_run_args(&RunFlags {
+      service: "web",
+      command: None,
+      no_tty: false,
+      no_deps: false,
+      detach: false,
+      service_ports: false,
+      workdir: None,
+      user: None,
+      entrypoint: None,
+    })
+    .unwrap();
+    assert_eq!(minimal, ["run", "--rm", "--", "web"]);
+
+    let cmd = strings(&["-c", "echo hi"]);
+    let full = build_run_args(&RunFlags {
+      service: "-weird",
+      command: Some(&cmd),
+      no_tty: true,
+      no_deps: true,
+      detach: false,
+      service_ports: true,
+      workdir: Some("/app"),
+      user: Some("1000:1000"),
+      entrypoint: Some("/bin/sh"),
+    })
+    .unwrap();
+    assert_eq!(
+      full,
+      [
+        "run",
+        "--rm",
+        "--no-tty",
+        "--no-deps",
+        "--service-ports",
+        "--workdir",
+        "/app",
+        "--user",
+        "1000:1000",
+        "--entrypoint",
+        "/bin/sh",
+        "--",
+        "-weird",
+        "-c",
+        "echo hi",
+      ]
+    );
+
+    let detach_err = build_run_args(&RunFlags {
+      service: "web",
+      command: None,
+      no_tty: false,
+      no_deps: false,
+      detach: true,
+      service_ports: false,
+      workdir: None,
+      user: None,
+      entrypoint: None,
+    })
+    .unwrap_err();
+    let msg = detach_err.to_string();
+    assert!(msg.contains("--rm"), "{msg}");
+    assert!(msg.contains("-d"), "{msg}");
+    assert!(msg.contains("--detach"), "{msg}");
+
+    let empty_err = build_run_args(&RunFlags {
+      service: "",
+      command: None,
+      no_tty: false,
+      no_deps: false,
+      detach: false,
+      service_ports: false,
+      workdir: None,
+      user: None,
+      entrypoint: None,
+    })
+    .unwrap_err();
+    assert!(
+      empty_err.to_string().contains("Service name"),
+      "{empty_err}"
+    );
+  }
+
+  #[test]
+  fn run_env_override_yaml_escapes_dollars_and_validates_keys() {
+    let env = HashMap::from([
+      (
+        String::from("Z_LAST"),
+        String::from("pa$word $FOO ${BAR} $$"),
+      ),
+      (String::from("A_BOOL"), String::from("true")),
+      (String::from("B_NUM"), String::from("123")),
+      (String::from("C_EMPTY"), String::from("")),
+      (String::from("D_MULTI"), String::from("line1\nline2")),
+      (String::from("E.punct-_[0]"), String::from("a'b\"c: #x")),
+    ]);
+    let yaml = run_env_override_yaml("web", &env).unwrap();
+
+    // Parse back and verify every value is a YAML string with `$` doubled.
+    let parsed: serde_yaml_ng::Value =
+      serde_yaml_ng::from_str(&yaml).unwrap();
+    let env_map = parsed["services"]["web"]["environment"]
+      .as_mapping()
+      .unwrap();
+    assert_eq!(
+      env_map
+        .get(serde_yaml_ng::Value::String(String::from("Z_LAST")))
+        .and_then(|v| v.as_str()),
+      Some("pa$$word $$FOO $${BAR} $$$$")
+    );
+    assert_eq!(
+      env_map
+        .get(serde_yaml_ng::Value::String(String::from("A_BOOL")))
+        .and_then(|v| v.as_str()),
+      Some("true")
+    );
+    assert_eq!(
+      env_map
+        .get(serde_yaml_ng::Value::String(String::from("B_NUM")))
+        .and_then(|v| v.as_str()),
+      Some("123")
+    );
+    assert_eq!(
+      env_map
+        .get(serde_yaml_ng::Value::String(String::from("C_EMPTY")))
+        .and_then(|v| v.as_str()),
+      Some("")
+    );
+    assert_eq!(
+      env_map
+        .get(serde_yaml_ng::Value::String(String::from("D_MULTI")))
+        .and_then(|v| v.as_str()),
+      Some("line1\nline2")
+    );
+    assert_eq!(
+      env_map
+        .get(serde_yaml_ng::Value::String(String::from(
+          "E.punct-_[0]"
+        )))
+        .and_then(|v| v.as_str()),
+      Some("a'b\"c: #x")
+    );
+
+    // Deterministic key order.
+    let keys = env_map
+      .keys()
+      .map(|k| k.as_str().unwrap())
+      .collect::<Vec<_>>();
+    assert_eq!(
+      keys,
+      [
+        "A_BOOL",
+        "B_NUM",
+        "C_EMPTY",
+        "D_MULTI",
+        "E.punct-_[0]",
+        "Z_LAST"
+      ]
+    );
+
+    // Service name with `$` is escaped too.
+    let svc_yaml = run_env_override_yaml(
+      "svc$1",
+      &HashMap::from([(String::from("K"), String::from("V"))]),
+    )
+    .unwrap();
+    let svc_parsed: serde_yaml_ng::Value =
+      serde_yaml_ng::from_str(&svc_yaml).unwrap();
+    assert!(svc_parsed["services"]["svc$$1"].is_mapping());
+
+    // Empty service name is refused.
+    run_env_override_yaml("", &env).unwrap_err();
+
+    // Invalid env variable names are refused without leaking values.
+    for bad_key in ["", "FOO=BAR", "A B", "$FOO", "A\nB"] {
+      let e = run_env_override_yaml(
+        "web",
+        &HashMap::from([(
+          bad_key.to_string(),
+          String::from("top_secret_val"),
+        )]),
+      )
+      .unwrap_err();
+      let msg = e.to_string();
+      assert!(msg.contains("Invalid run env variable name"), "{msg}");
+      assert!(!msg.contains("top_secret_val"), "{msg}");
+    }
+  }
+
+  #[tokio::test]
+  async fn run_env_override_file_permissions_cleanup_and_errors() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let base = crate::test_dir::test_dir("incus-run-env-file");
+
+    // Normal write + explicit remove.
+    let file = RunEnvOverrideFile::write_in(
+      &base,
+      String::from(
+        "services:\n  web:\n    environment:\n      K: V\n",
+      ),
+    )
+    .await
+    .unwrap();
+    let path = file.path();
+    let dir = path.parent().unwrap().to_path_buf();
+    assert!(path.exists());
+    assert_eq!(
+      std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+      0o700
+    );
+    assert_eq!(
+      std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+      0o600
+    );
+    assert_eq!(file.path_string(), path.to_string_lossy());
+    file.remove().await;
+    assert!(!path.exists());
+    assert!(!dir.exists());
+
+    // Drop without remove (cancel / early return) still removes dir and file.
+    let (drop_path, drop_dir) = {
+      let file = RunEnvOverrideFile::write_in(
+        &base,
+        String::from("services: {}\n"),
+      )
+      .await
+      .unwrap();
+      let p = file.path();
+      let d = p.parent().unwrap().to_path_buf();
+      assert!(p.exists());
+      (p, d)
+    };
+    assert!(!drop_path.exists());
+    assert!(!drop_dir.exists());
+
+    // Comma in base_dir is refused without creating anything.
+    let comma_dir = base.join("a,b");
+    let e = RunEnvOverrideFile::write_in(
+      &comma_dir,
+      String::from("services: {}\n"),
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(e.to_string().contains("comma"), "{e}");
+    assert!(!comma_dir.exists());
+
+    // Unwritable base_dir (a regular file) fails closed.
+    let not_a_dir = base.join("not-a-dir");
+    std::fs::write(&not_a_dir, "x").unwrap();
+    let e = RunEnvOverrideFile::write_in(
+      &not_a_dir,
+      String::from("services: {}\n"),
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(
+      e.to_string().contains("Failed to create run env directory"),
+      "{e}"
+    );
   }
 }

@@ -53,6 +53,22 @@ case $cmd in
       if [ -e "$dir/hang-up" ]; then touch "$dir/hanging"; exec sleep 30; fi
     done
     ;;
+  run)
+    create_project
+    for f in $files; do
+      case $(basename "$f") in
+        run-env.yaml)
+          printf '%s' "$f" > "$dir/run-env-path"
+          stat -c '%a' "$f" > "$dir/run-env-mode"
+          stat -c '%a' "$(dirname "$f")" > "$dir/run-env-dir-mode"
+          cat "$f" > "$dir/run-env-contents"
+          ;;
+      esac
+    done
+    if [ -e "$dir/hang-run" ]; then touch "$dir/hanging"; exec sleep 30; fi
+    if [ -e "$dir/fail-run-after" ]; then echo "run failed" >&2; exit 1; fi
+    echo "one-off ok"
+    ;;
   stop | down)
     # Exits 0 also when it couldn't, as the real one.
     for i in "$instances"/*; do

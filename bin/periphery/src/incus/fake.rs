@@ -20,7 +20,9 @@ use komodo_client::entities::{
   server::ContainerRuntime,
   stack::{Stack, StackConfig},
 };
-use periphery_client::api::compose::{ComposePull, ComposeUp};
+use periphery_client::api::compose::{
+  ComposePull, ComposeRun, ComposeUp,
+};
 use serde_json::{Value, json};
 use tokio::net::UnixListener;
 
@@ -244,6 +246,27 @@ impl FakeIncus {
       registry_token: None,
       replacers: Vec::new(),
       write_only: false,
+    }
+  }
+
+  pub fn run(&self, stack: Stack, service: &str) -> ComposeRun {
+    ComposeRun {
+      stack,
+      repo: None,
+      git_token: None,
+      registry_token: None,
+      replacers: Vec::new(),
+      service: service.to_string(),
+      command: None,
+      no_tty: None,
+      no_deps: None,
+      detach: None,
+      service_ports: None,
+      env: None,
+      workdir: None,
+      user: None,
+      entrypoint: None,
+      pull: None,
     }
   }
 }
