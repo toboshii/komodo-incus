@@ -4,12 +4,15 @@
 use std::{collections::HashMap, path::Path, time::Duration};
 
 use anyhow::{Context, anyhow};
-use reqwest::{Method, StatusCode};
+use futures_util::StreamExt;
+use reqwest::{Method, StatusCode, header::CONTENT_DISPOSITION};
 use serde::{Deserialize, Deserializer, de::DeserializeOwned};
 
 use super::config;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+pub const CONSOLE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_CONSOLE_BYTES: usize = 4 * 1024 * 1024;
 
 pub struct IncusClient(reqwest::Client);
 
@@ -314,6 +317,83 @@ impl IncusClient {
     self.get("/1.0/images?recursion=1&all-projects=true").await
   }
 
+  /// Drains a running instance's ring buffer or reads a stopped
+  /// instance's `console.log` (`from_file = true`). `None` on 404.
+  pub async fn console_log(
+    &self,
+    project: &str,
+    name: &str,
+    timeout: Duration,
+  ) -> Result<Option<ConsoleLog>, ConsoleLogError> {
+    let path = format!(
+      "/1.0/instances/{}/console?project={}",
+      urlencoding::encode(name),
+      urlencoding::encode(project)
+    );
+    let response = self
+      .0
+      .get(format!("http://incus{path}"))
+      .timeout(timeout)
+      .send()
+      .await
+      .with_context(|| {
+        format!(
+          "Failed to reach Incus at {}",
+          config().incus_socket.display()
+        )
+      })
+      .map_err(ConsoleLogError::Other)?;
+    let status = response.status();
+    if status == StatusCode::NOT_FOUND {
+      return Ok(None);
+    }
+    let from_file = response
+      .headers()
+      .get(CONTENT_DISPOSITION)
+      .and_then(|v| v.to_str().ok())
+      .is_some_and(disposition_has_filename);
+    if !status.is_success() {
+      let body = response
+        .bytes()
+        .await
+        .context("Failed to read the Incus console error response")
+        .map_err(ConsoleLogError::Other)?;
+      let err = match parse_response::<serde_json::Value>(&body) {
+        Err(e) => e,
+        Ok(_) => anyhow!("HTTP {status}"),
+      };
+      let msg = format!("GET {path} ({status}): {err:#}");
+      // Only Incus's own 500 "connection refused" (monitor socket
+      // starting/stopping), never a failure to reach incus_socket.
+      if status == StatusCode::INTERNAL_SERVER_ERROR
+        && err.to_string().contains("connection refused")
+      {
+        return Err(ConsoleLogError::MonitorRefused(msg));
+      }
+      return Err(ConsoleLogError::Other(anyhow!(msg)));
+    }
+    let mut bytes = Vec::new();
+    let mut truncated = false;
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+      let chunk = chunk
+        .context("Failed to read the Incus console response")
+        .map_err(ConsoleLogError::Other)?;
+      let remaining = MAX_CONSOLE_BYTES.saturating_sub(bytes.len());
+      if chunk.len() > remaining {
+        bytes.extend_from_slice(&chunk[..remaining]);
+        truncated = true;
+        break;
+      }
+      bytes.extend_from_slice(&chunk);
+    }
+    Ok(Some(ConsoleLog {
+      bytes,
+      from_file,
+      truncated,
+    }))
+  }
+
   async fn get<T: DeserializeOwned>(
     &self,
     path: &str,
@@ -377,6 +457,34 @@ fn parse_response<T: DeserializeOwned>(
     .context("Incus answered something else than expected")
 }
 
+/// Whether `Content-Disposition` carries a non-empty `filename=`.
+/// Incus sends `inline;filename=` (empty) for a running container's
+/// ring buffer and `inline;filename=/var/log/incus/.../console.log`
+/// for a stopped container's file on disk.
+fn disposition_has_filename(header: &str) -> bool {
+  header.split(';').any(|part| {
+    part
+      .trim()
+      .strip_prefix("filename=")
+      .is_some_and(|val| !val.trim().trim_matches('"').is_empty())
+  })
+}
+
+#[derive(Debug, Clone)]
+pub struct ConsoleLog {
+  pub bytes: Vec<u8>,
+  pub from_file: bool,
+  pub truncated: bool,
+}
+
+#[derive(Debug)]
+pub enum ConsoleLogError {
+  /// Incus 500 "connection refused" while an instance's monitor
+  /// socket is starting or stopping.
+  MonitorRefused(String),
+  Other(anyhow::Error),
+}
+
 /// Go writes an empty map / list as `null`.
 fn null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
@@ -429,6 +537,8 @@ pub struct IncusInstance {
   pub status_code: u32,
   #[serde(default)]
   pub created_at: String,
+  #[serde(default)]
+  pub last_used_at: String,
   #[serde(default, deserialize_with = "null_default")]
   pub config: HashMap<String, String>,
   #[serde(default, deserialize_with = "null_default")]
@@ -491,5 +601,14 @@ mod tests {
         .unwrap();
     let e = client.server().await.unwrap_err();
     assert!(format!("{e:#}").contains("Failed to reach Incus"));
+  }
+
+  #[test]
+  fn content_disposition_distinguishes_stopped_console_file() {
+    assert!(!disposition_has_filename("inline;filename="));
+    assert!(!disposition_has_filename("inline; filename=\"\""));
+    assert!(disposition_has_filename(
+      "inline;filename=/var/log/incus/app_web-1/console.log"
+    ));
   }
 }

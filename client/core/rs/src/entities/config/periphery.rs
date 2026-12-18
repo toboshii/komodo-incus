@@ -355,6 +355,27 @@ pub struct PeripheryConfig {
   #[serde(default)]
   pub incus_helper_version: String,
 
+  /// Maximum size in MiB of each collected Incus container log file
+  /// before it is rotated.
+  /// Only used with `container_runtime = "incus"`.
+  /// Default: `10`
+  #[serde(default = "default_incus_log_max_size_mb")]
+  pub incus_log_max_size_mb: u64,
+
+  /// Maximum number of log files kept per Incus container (the active
+  /// file plus rotated backups).
+  /// Only used with `container_runtime = "incus"`.
+  /// Default: `3`
+  #[serde(default = "default_incus_log_max_files")]
+  pub incus_log_max_files: usize,
+
+  /// Days to keep stored log files of Incus containers and projects
+  /// that no longer exist before removing them.
+  /// Only used with `container_runtime = "incus"`.
+  /// Default: `7`
+  #[serde(default = "default_incus_log_retention_days")]
+  pub incus_log_retention_days: u64,
+
   /// Optional. Path to a file Periphery maintains to reflect its connection status.
   ///
   /// The file is created (containing the connected Core hosts) once a Core connection
@@ -484,6 +505,18 @@ fn default_incus_compose_path() -> String {
   String::from("incus-compose")
 }
 
+fn default_incus_log_max_size_mb() -> u64 {
+  10
+}
+
+fn default_incus_log_max_files() -> usize {
+  3
+}
+
+fn default_incus_log_retention_days() -> u64 {
+  7
+}
+
 impl Default for PeripheryConfig {
   fn default() -> Self {
     Self {
@@ -512,6 +545,9 @@ impl Default for PeripheryConfig {
       incus_compose_path: default_incus_compose_path(),
       incus_sidecar_url: Default::default(),
       incus_helper_version: Default::default(),
+      incus_log_max_size_mb: default_incus_log_max_size_mb(),
+      incus_log_max_files: default_incus_log_max_files(),
+      incus_log_retention_days: default_incus_log_retention_days(),
       health_file: None,
       logging: Default::default(),
       pretty_startup_config: Default::default(),
@@ -576,6 +612,9 @@ impl PeripheryConfig {
         &self.incus_sidecar_url,
       ),
       incus_helper_version: self.incus_helper_version.clone(),
+      incus_log_max_size_mb: self.incus_log_max_size_mb,
+      incus_log_max_files: self.incus_log_max_files,
+      incus_log_retention_days: self.incus_log_retention_days,
       health_file: self.health_file.clone(),
       logging: logger::sanitized(&self.logging),
       pretty_startup_config: self.pretty_startup_config,
@@ -756,6 +795,9 @@ mod tests {
       assert_eq!(config.incus_compose_path, "incus-compose");
       assert_eq!(config.incus_sidecar_url, "");
       assert_eq!(config.incus_helper_version, "");
+      assert_eq!(config.incus_log_max_size_mb, 10);
+      assert_eq!(config.incus_log_max_files, 3);
+      assert_eq!(config.incus_log_retention_days, 7);
     }
     let shown = PeripheryConfig {
       container_runtime: ContainerRuntime::Incus,
@@ -765,6 +807,9 @@ mod tests {
         "https://user:hunter2@10.0.0.1:8443",
       ),
       incus_helper_version: String::from("1.4.2"),
+      incus_log_max_size_mb: 1,
+      incus_log_max_files: 2,
+      incus_log_retention_days: 3,
       ..Default::default()
     }
     .sanitized();
@@ -774,6 +819,9 @@ mod tests {
     assert!(shown.incus_sidecar_url.contains("10.0.0.1:8443"));
     assert!(!shown.incus_sidecar_url.contains("hunter2"));
     assert_eq!(shown.incus_helper_version, "1.4.2");
+    assert_eq!(shown.incus_log_max_size_mb, 1);
+    assert_eq!(shown.incus_log_max_files, 2);
+    assert_eq!(shown.incus_log_retention_days, 3);
   }
 
   /// A provider entry which doesn't parse fails the config (which

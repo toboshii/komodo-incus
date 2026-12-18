@@ -50,6 +50,9 @@ impl Resolve<crate::api::Args> for GetContainerLog {
     self,
     _: &crate::api::Args,
   ) -> anyhow::Result<Log> {
+    if crate::incus::enabled() {
+      return crate::incus::logs::get_container_log(self).await;
+    }
     let GetContainerLog {
       name,
       tail,
@@ -81,6 +84,9 @@ impl Resolve<crate::api::Args> for GetContainerLogSearch {
     self,
     _: &crate::api::Args,
   ) -> anyhow::Result<Log> {
+    if crate::incus::enabled() {
+      return crate::incus::logs::search_container_log(self).await;
+    }
     Ok(
       run_komodo_shell_command(
         "Get container log grep",

@@ -39,7 +39,7 @@ Answered on 2026-12-17.
 
 The smaller decisions are still open, in [open-questions.md](open-questions.md).
 
-**Next step:** [phase 2](plan.md#phase-2-daily-operation), starting with the log collector. How to build and test is in [plan.md](plan.md#working-on-this).
+**Next step:** the rest of [phase 2](plan.md#phase-2-daily-operation). The log collector is done. How to build and test is in [plan.md](plan.md#working-on-this).
 
 ## Where to read more
 

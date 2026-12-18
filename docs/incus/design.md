@@ -76,13 +76,36 @@ Tested on Incus 7.7:
 - A full 128 KB buffer can fail with `message too long`. Its content is then lost.
 - `incus-compose logs` and `incus console --show-log` read the same buffer.
 
-So Periphery cannot read logs on demand. It needs a collector:
+- A stopped container answers with `console.log` from disk. That holds the last 128 KB of the run, **including lines already read**, and reading does not empty it. The next start overwrites it.
+- `DELETE` on the console empties both, also while the container runs. Periphery does not use it.
+- The only mark that tells the two apart is the `Content-Disposition` header: its file name is empty for a running container.
+- The read fails for a moment with `connection refused` while a container starts or stops.
 
-1. Poll the console of every running instance that has a deploy record, every 2 seconds. In a test this caught all 2,333 lines with no gap.
-2. Add the read time to each line, and append it to a size-limited file per instance.
-3. Answer Komodo's log, tail and search requests from those files.
+So Periphery cannot read logs on demand. It has a collector, in `bin/periphery/src/incus/logs/`:
 
-This gives more than the 128 KB first expected: history across restarts, and approximate timestamps. Two limits remain. A container that writes more than 128 KB between polls loses lines. Anyone who runs `incus-compose logs` takes lines away from Komodo.
+1. It reads the console of every instance in an Incus project that Komodo created, every 2 seconds. After a read of 16 KB or more it reads every half second. It never reads other projects.
+2. It adds the read time to each line, and appends it to a file per instance, in `{root_directory}/incus/logs/{incus project}/`. Only the owner can read the files.
+3. After a container stops, it reads `console.log` once, and stores what comes after the last line it has.
+4. It answers Komodo's log, tail and search requests from those files only.
+
+`state.json` in the same directory has the position per instance, so a restart of Periphery neither repeats nor loses lines. The position moves only after the lines are on disk. When the disk is full, up to 4 MB waits in memory.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `incus_log_max_size_mb` | 10 | A file larger than this is rotated |
+| `incus_log_max_files` | 3 | Files per instance, with the current one |
+| `incus_log_retention_days` | 7 | How long the logs of a removed instance stay |
+
+Tested live: 40 KB/s for 60 seconds gave all 24,000 lines, once each and in order, across two rotations, a restart of Periphery and a stop. A burst of 1 MB kept only the last 1,313 of 11,000 lines, with a `[komodo]` line that says output was lost.
+
+Lines are lost when:
+
+- a container writes more than about 64 KB between two reads
+- it stops, starts and runs again between two reads
+- someone runs `incus-compose logs` or `incus console --show-log` on a running container
+- Periphery is down for longer than the 128 KB buffer lasts
+
+stdout and stderr arrive as one stream, so Komodo shows everything as stdout.
 
 The bug was reported as [lxc/incus#4408](https://github.com/lxc/incus/issues/4408). A bot closed it because it was not filed through the web form, so no maintainer answered.
 

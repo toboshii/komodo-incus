@@ -76,11 +76,11 @@ Differences from the plan above:
 - Unsupported requests are refused in one place, `check_supported` in `bin/periphery/src/incus/mod.rs`. It is a list of what is allowed, so new upstream requests are refused until someone adds them.
 - Stopping over REST when the compose files are gone is not built. The action fails and says why.
 - A full destroy also deletes instances marked `user.incus-compose.temp`. A cancelled `up` leaves one, and `down` does not remove it.
-- The UI hides the container and prune buttons on an Incus Server, because Periphery refuses them. The log view is still there and shows "No log." until phase 2.
+- The UI hides the container and prune buttons on an Incus Server, because Periphery refuses them.
 
 ## Phase 2: daily operation
 
-- **Logs and search:** the [collector](design.md#logs) in `bin/periphery/src/incus/logs.rs`, with limits on file size and age. Build it first: until it runs, output is not kept. The Stack log view must not read the console itself.
+- **Logs and search:** done, see the [collector](design.md#logs). Not tested live: a full disk, and the removal of old logs after the retention time. Both have unit tests.
 - **Exec:** `incus exec --project P -t -- INSTANCE CMD`. Hide attach.
 - **Stats:** CPU needs two samples of `state.cpu.usage`. Memory, network and process counts are in the same response.
 - **Inspect:** fill Komodo's `Container` as far as the fields map.

@@ -3428,6 +3428,7 @@ dependencies = [
  "mogh_server",
  "periphery_client",
  "portable-pty",
+ "regex",
  "reqwest",
  "rustls",
  "serde",
